@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,7 +18,12 @@ import (
 	"time"
 )
 
-const maxReportBytes = 64 << 10
+const (
+	maxReportBytes    = 64 << 10
+	discoveryPort     = 7777
+	discoveryQuestion = "devpulse?"
+	discoveryAnswer   = "devpulse "
+)
 
 var (
 	unsafeFileChars = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
@@ -39,9 +45,27 @@ func serve(config Config, addr, dataDir string) error {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		showDashboard(w, r, config, dataDir)
 	})
+	if host, port, err := net.SplitHostPort(addr); err == nil && (host == "" || host == "0.0.0.0") {
+		go answerDiscovery(port)
+	}
 	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("devpulse serving on %s, reports in %s", addr, dataDir)
+	log.Printf("devpulse %s serving on %s, reports in %s", version, addr, dataDir)
 	return server.ListenAndServe()
+}
+
+func answerDiscovery(httpPort string) {
+	conn, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", discoveryPort))
+	if err != nil {
+		log.Printf("LAN discovery off: %v", err)
+		return
+	}
+	buffer := make([]byte, 64)
+	for {
+		n, from, err := conn.ReadFrom(buffer)
+		if err == nil && string(buffer[:n]) == discoveryQuestion {
+			conn.WriteTo([]byte(discoveryAnswer+httpPort), from)
+		}
+	}
 }
 
 func devForToken(tokens map[string]string, authorization string) string {

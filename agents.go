@@ -39,16 +39,29 @@ func (a *AgentStats) addTokens(t Tokens) {
 	a.Tokens.Cache.Write += t.Cache.Write
 }
 
-func collectAgents(since time.Time) []AgentStats {
+func installedAgentCollectors(since time.Time) []*AgentStats {
 	home, _ := os.UserHomeDir()
-	found := []*AgentStats{
+	return []*AgentStats{
 		collectOpenCode(since),
 		collectClaudeCode(claudeRoots(home), since),
 		collectCodex(codexHomes(home), since),
 		collectGemini(filepath.Join(home, ".gemini", "tmp"), since),
 	}
+}
+
+func installedAgents() []string {
+	var names []string
+	for _, agent := range installedAgentCollectors(time.Now()) {
+		if agent != nil {
+			names = append(names, agent.Name)
+		}
+	}
+	return names
+}
+
+func collectAgents(since time.Time) []AgentStats {
 	agents := []AgentStats{}
-	for _, agent := range found {
+	for _, agent := range installedAgentCollectors(since) {
 		if agent != nil && (agent.Sessions > 0 || agent.Prompts > 0 || agent.Note != "") {
 			agents = append(agents, *agent)
 		}

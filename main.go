@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,16 +19,18 @@ import (
 )
 
 type Config struct {
-	Name   string   `json:"name"`
-	GitHub string   `json:"github"`
-	Server string   `json:"server"`
-	Token  string   `json:"token"`
-	Roots  []string `json:"roots"`
+	Name   string   `json:"name,omitempty"`
+	GitHub string   `json:"github,omitempty"`
+	Server string   `json:"server,omitempty"`
+	Token  string   `json:"token,omitempty"`
+	Roots  []string `json:"roots,omitempty"`
 
-	Tokens            map[string]string `json:"tokens"`
-	GitHubToken       string            `json:"github_token"`
-	DashboardUser     string            `json:"dashboard_user"`
-	DashboardPassword string            `json:"dashboard_password"`
+	Tokens            map[string]string `json:"tokens,omitempty"`
+	Listen            string            `json:"listen,omitempty"`
+	DataDir           string            `json:"data_dir,omitempty"`
+	GitHubToken       string            `json:"github_token,omitempty"`
+	DashboardUser     string            `json:"dashboard_user,omitempty"`
+	DashboardPassword string            `json:"dashboard_password,omitempty"`
 }
 
 type RepoStats struct {
@@ -50,6 +54,8 @@ type Report struct {
 
 const commandTimeout = 60 * time.Second
 
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -57,16 +63,40 @@ func main() {
 	command := os.Args[1]
 	flags := flag.NewFlagSet(command, flag.ExitOnError)
 	configPath := flags.String("config", defaultConfigPath(), "config file")
-	addr := flags.String("addr", ":7777", "listen address (serve)")
-	dataDir := flags.String("data", "reports", "reports directory (serve)")
+	addr := flags.String("addr", "", "listen address (serve), default from config or :7777")
+	dataDir := flags.String("data", "", "reports directory (serve), default from config")
+	name := flags.String("name", "", "your name (setup)")
+	server := flags.String("server", "", "manager URL (setup)")
+	token := flags.String("token", "", "your token from the manager (setup)")
 	flags.Parse(os.Args[2:])
 
+	if command == "version" {
+		fmt.Println("devpulse", version)
+		return
+	}
+
 	config, err := loadConfig(*configPath)
+	if command == "setup" && errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
 	if err != nil {
 		fail(err)
 	}
 
 	switch command {
+	case "setup":
+		if *name != "" {
+			config.Name = *name
+		}
+		if *server != "" {
+			config.Server = *server
+		}
+		if *token != "" {
+			config.Token = *token
+		}
+		if err := setup(config, *configPath); err != nil {
+			fail(err)
+		}
 	case "show":
 		fmt.Print(formatReport(collect(config, time.Now())))
 	case "send":
@@ -77,14 +107,20 @@ func main() {
 		}
 		fmt.Println("sent to", config.Server)
 	case "serve":
-		fail(serve(config, *addr, *dataDir))
+		fail(serve(config, firstNonEmpty(*addr, config.Listen, ":7777"), firstNonEmpty(*dataDir, config.DataDir, defaultDataDir())))
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: devpulse show|send|serve [-config file] [-addr :7777] [-data reports]")
+	fmt.Fprintln(os.Stderr, `usage: devpulse <command> [-config file]
+
+  setup    interactive setup for a dev, the manager, or both
+  show     preview today's report
+  send     send today's report to the manager
+  serve    run the team dashboard [-addr :7777] [-data dir]
+  version  print the version`)
 	os.Exit(2)
 }
 
@@ -99,6 +135,23 @@ func defaultConfigPath() string {
 		return "devpulse.json"
 	}
 	return filepath.Join(dir, "devpulse.json")
+}
+
+func defaultDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "reports"
+	}
+	return filepath.Join(home, ".local", "share", "devpulse", "reports")
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func loadConfig(path string) (Config, error) {
