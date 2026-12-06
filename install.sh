@@ -19,7 +19,7 @@ case "$(uname -m)" in
   *) echo "devpulse: unsupported CPU $(uname -m)" >&2; exit 1 ;;
 esac
 
-version="${DEVPULSE_VERSION:-$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d'"' -f4)}"
+version="${DEVPULSE_VERSION:-$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" | grep '"tag_name"' | cut -d'"' -f4)}"
 if [ -z "$version" ]; then
   echo "devpulse: no release found at github.com/$repo" >&2
   exit 1
@@ -54,4 +54,8 @@ case ":$PATH:" in
 esac
 echo
 
-"$bin_dir/devpulse" setup "$@" </dev/tty
+if (: </dev/tty) 2>/dev/null; then
+  "$bin_dir/devpulse" setup "$@" </dev/tty
+else
+  echo "No terminal for questions here. Finish with: $bin_dir/devpulse setup $*"
+fi
