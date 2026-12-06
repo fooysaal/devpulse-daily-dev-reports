@@ -7,7 +7,10 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $repo = 'fooysaal/devpulse-daily-dev-reports'
-$version = if ($env:DEVPULSE_VERSION) { $env:DEVPULSE_VERSION } else { (Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1")[0].tag_name }
+$api = "https://api.github.com/repos/$repo/releases"
+$version = if ($env:DEVPULSE_VERSION) { $env:DEVPULSE_VERSION } else {
+    try { (Invoke-RestMethod "$api/latest").tag_name } catch { (Invoke-RestMethod "${api}?per_page=1")[0].tag_name }
+}
 if (-not $version) { throw "devpulse: no release found at github.com/$repo" }
 
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
@@ -31,6 +34,11 @@ if (-not $expected -or $expected -ne $actual) {
     Remove-Item $download
     throw 'devpulse: checksum mismatch, not installing'
 }
+# Windows locks a running exe but lets it be renamed, so move the old one aside; stopping the dashboard lets setup restart it on the new binary.
+$old = "$exe.old"
+try { schtasks /end /tn devpulse-serve 2>$null | Out-Null } catch {}
+Remove-Item $old -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) { Move-Item -Force $exe $old }
 Move-Item -Force $download $exe
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

@@ -50,6 +50,10 @@ func serve(config Config, addr, dataDir string) error {
 	}
 	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("devpulse %s serving on %s, reports in %s", version, addr, dataDir)
+	legacyDir, _ := filepath.Abs("reports")
+	if currentDir, _ := filepath.Abs(dataDir); currentDir != legacyDir && isDir(legacyDir) {
+		log.Printf("./reports may hold reports from an older devpulse; move them to %s or run: devpulse serve -data reports", dataDir)
+	}
 	return server.ListenAndServe()
 }
 
@@ -62,7 +66,11 @@ func answerDiscovery(httpPort string) {
 	buffer := make([]byte, 64)
 	for {
 		n, from, err := conn.ReadFrom(buffer)
-		if err == nil && string(buffer[:n]) == discoveryQuestion {
+		if err != nil {
+			time.Sleep(time.Second)
+			continue
+		}
+		if string(buffer[:n]) == discoveryQuestion {
 			conn.WriteTo([]byte(discoveryAnswer+httpPort), from)
 		}
 	}

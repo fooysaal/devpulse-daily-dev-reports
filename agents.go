@@ -39,29 +39,44 @@ func (a *AgentStats) addTokens(t Tokens) {
 	a.Tokens.Cache.Write += t.Cache.Write
 }
 
-func installedAgentCollectors(since time.Time) []*AgentStats {
-	home, _ := os.UserHomeDir()
-	return []*AgentStats{
-		collectOpenCode(since),
-		collectClaudeCode(claudeRoots(home), since),
-		collectCodex(codexHomes(home), since),
-		collectGemini(filepath.Join(home, ".gemini", "tmp"), since),
-	}
-}
-
 func installedAgents() []string {
+	home, _ := os.UserHomeDir()
 	var names []string
-	for _, agent := range installedAgentCollectors(time.Now()) {
-		if agent != nil {
-			names = append(names, agent.Name)
-		}
+	if _, err := exec.LookPath("opencode"); err == nil {
+		names = append(names, "OpenCode")
+	}
+	if anySubdir(claudeRoots(home), "projects") {
+		names = append(names, "Claude Code")
+	}
+	if anySubdir(codexHomes(home), "sessions", "archived_sessions") {
+		names = append(names, "Codex")
+	}
+	if isDir(filepath.Join(home, ".gemini", "tmp")) {
+		names = append(names, "Gemini CLI")
 	}
 	return names
 }
 
+func anySubdir(roots []string, subdirs ...string) bool {
+	for _, root := range roots {
+		for _, subdir := range subdirs {
+			if isDir(filepath.Join(strings.TrimSpace(root), subdir)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func collectAgents(since time.Time) []AgentStats {
+	home, _ := os.UserHomeDir()
 	agents := []AgentStats{}
-	for _, agent := range installedAgentCollectors(since) {
+	for _, agent := range []*AgentStats{
+		collectOpenCode(since),
+		collectClaudeCode(claudeRoots(home), since),
+		collectCodex(codexHomes(home), since),
+		collectGemini(filepath.Join(home, ".gemini", "tmp"), since),
+	} {
 		if agent != nil && (agent.Sessions > 0 || agent.Prompts > 0 || agent.Note != "") {
 			agents = append(agents, *agent)
 		}

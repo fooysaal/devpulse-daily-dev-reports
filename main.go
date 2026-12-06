@@ -107,7 +107,7 @@ func main() {
 		}
 		fmt.Println("sent to", config.Server)
 	case "serve":
-		fail(serve(config, firstNonEmpty(*addr, config.Listen, ":7777"), firstNonEmpty(*dataDir, config.DataDir, defaultDataDir())))
+		fail(serve(config, firstNonEmpty(*addr, config.Listen, ":7777"), expandHome(firstNonEmpty(*dataDir, config.DataDir, defaultDataDir()))))
 	default:
 		usage()
 	}

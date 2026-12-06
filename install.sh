@@ -19,7 +19,8 @@ case "$(uname -m)" in
   *) echo "devpulse: unsupported CPU $(uname -m)" >&2; exit 1 ;;
 esac
 
-version="${DEVPULSE_VERSION:-$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" | grep '"tag_name"' | cut -d'"' -f4)}"
+api="https://api.github.com/repos/$repo/releases"
+version="${DEVPULSE_VERSION:-$({ curl -fsSL "$api/latest" 2>/dev/null || curl -fsSL "$api?per_page=1"; } | grep '"tag_name"' | cut -d'"' -f4)}"
 if [ -z "$version" ]; then
   echo "devpulse: no release found at github.com/$repo" >&2
   exit 1

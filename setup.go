@@ -127,15 +127,22 @@ func setupManager(config *Config) {
 
 func setupDev(config *Config, isManager bool) error {
 	fmt.Println("\nYour daily report")
+	previousName := config.Name
 	config.Name = ask("  Your name", firstNonEmpty(config.Name, gitUserName(), currentUserName()))
 	config.GitHub = ask("  GitHub username, for PR counts (optional)", firstNonEmpty(config.GitHub, githubLogin()))
 
 	if isManager {
+		if previousToken := config.Tokens[previousName]; previousName != config.Name && previousToken != "" && previousToken == config.Token {
+			delete(config.Tokens, previousName)
+			if config.Tokens[config.Name] == "" {
+				config.Tokens[config.Name] = previousToken
+			}
+		}
 		if config.Tokens[config.Name] == "" {
 			config.Tokens[config.Name] = randomSecret(24)
 		}
 		config.Token = config.Tokens[config.Name]
-		config.Server = "http://127.0.0.1:" + listenPort(config.Listen)
+		config.Server = "http://" + net.JoinHostPort(firstNonEmpty(listenHost(config.Listen), "127.0.0.1"), listenPort(config.Listen))
 	} else {
 		suggested := config.Server
 		if suggested == "" {
@@ -170,9 +177,14 @@ func finishManager(config Config, configPath string) {
 		}
 	}
 
-	server := "http://" + net.JoinHostPort(lanIP(), port)
+	host := listenHost(config.Listen)
+	server := "http://" + net.JoinHostPort(firstNonEmpty(host, lanIP()), port)
 	fmt.Printf("\nDashboard: %s  (login %s / %s)\n", server, config.DashboardUser, config.DashboardPassword)
-	fmt.Printf("If a firewall is on, allow TCP and UDP port %s (Ubuntu: sudo ufw allow %s).\n", port, port)
+	if host == "" {
+		fmt.Printf("If a firewall is on, allow TCP port %s and UDP port %d (Ubuntu: sudo ufw allow %s/tcp && sudo ufw allow %d/udp).\n", port, discoveryPort, port, discoveryPort)
+	} else {
+		fmt.Printf("If a firewall is on, allow TCP port %s (Ubuntu: sudo ufw allow %s/tcp).\n", port, port)
+	}
 
 	fmt.Println("\nSend each dev their own setup command:")
 	for _, name := range sortedKeys(config.Tokens) {
@@ -282,10 +294,26 @@ func privateNetworks() []*net.IPNet {
 }
 
 func lanIP() string {
+	// Dialing UDP sends nothing; it only asks the OS which local address the default route uses.
+	// The target must be a real internet address: tools like lerd bind TEST-NET addresses such as 192.0.2.1 locally.
+	if conn, err := net.Dial("udp4", "1.1.1.1:53"); err == nil {
+		defer conn.Close()
+		if address, ok := conn.LocalAddr().(*net.UDPAddr); ok && address.IP.IsPrivate() {
+			return address.IP.String()
+		}
+	}
 	if networks := privateNetworks(); len(networks) > 0 {
 		return networks[0].IP.String()
 	}
 	return "localhost"
+}
+
+func listenHost(listen string) string {
+	host, _, _ := net.SplitHostPort(listen)
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return ""
+	}
+	return host
 }
 
 func listenPort(listen string) string {
