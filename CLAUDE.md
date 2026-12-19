@@ -12,7 +12,7 @@ go run . show                 # preview today's report locally, sends nothing
 go run . serve -config x.json # dashboard; only accepts reports from devs in the config's "tokens" map
 ```
 
-Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which cross-builds six OS/arch binaries with `-X main.version=<tag>` and publishes them plus `checksums.txt`. A tag containing `-` (e.g. `v0.1.0-rc2`) becomes a pre-release. `install.sh` / `install.ps1` download from the latest release by asset name `devpulse-<os>-<arch>[.exe]`, so renaming assets breaks installers.
+Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which cross-builds six OS/arch binaries with `-X main.version=<tag>` and publishes them plus `checksums.txt`. The release notes come from the `## <tag>` section of `CHANGELOG.md`, and the release fails without one. A tag containing `-` (e.g. `v0.1.0-rc2`) becomes a pre-release. `install.sh` / `install.ps1` download from the latest release by asset name `devpulse-<os>-<arch>[.exe]`, so renaming assets breaks installers.
 
 ## Architecture
 

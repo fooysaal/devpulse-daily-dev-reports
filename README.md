@@ -43,6 +43,8 @@ The server names each report after the token that sent it, so one dev can't post
 
 **Forgot the password?** Run `devpulse setup` on the manager's computer, enter the same login name and choose a new one.
 
+**Updating?** Run the same install or setup command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+
 **Devs can't connect?** Allow TCP port 7777 in the manager's firewall (Ubuntu: `sudo ufw allow 7777/tcp`). Reserve the manager's IP address in your router, because devs need a new command if it changes. Unsent reports are kept until then.
 
 ## Commands
@@ -66,7 +68,7 @@ An agent shows up in the report when it was used today. Only counts and your not
 | Agent | Source |
 |---|---|
 | OpenCode | `opencode stats --days 0 --cost --json`, falling back to `opencode api get /api/experimental/session/stats` |
-| Claude Code | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects` (or `CLAUDE_CONFIG_DIR`). A prompt is a record with `origin.kind = "human"`. Tokens are deduped by message id, and subagent usage is included. |
+| Claude Code | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects` (or `CLAUDE_CONFIG_DIR`). A prompt is a record with `origin.kind = "human"`; summaries Claude Code writes itself are not counted. Tokens are deduped by message id, and subagent usage is included. |
 | Codex | `~/.codex/sessions` and `archived_sessions` (or `CODEX_HOME`). A prompt is an `event_msg` with type `user_message`. Tokens are today's increase in `token_count` → `total_token_usage`. |
 | Gemini CLI | `~/.gemini/tmp/*/chats/` (`.jsonl`, plus legacy `.json`). A prompt is a `user` message; tokens come from `gemini` messages. |
 
@@ -74,15 +76,15 @@ In the report, "in" means fresh input (input plus cache writes), and cache reads
 
 | Line | Source |
 |---|---|
-| Commits | `git log --all` since local midnight, author = the repo's `user.email`, across every repo found under `roots` (2 levels deep). |
-| Pushes | `update by push` entries in the remote-tracking reflogs since midnight. Only pushes made from that machine are counted. |
-| PRs | Counted on the server through the GitHub search API. Needs a `github_token` on the server and a GitHub username in the dev's settings; shown as `n/a` otherwise. |
+| Commits | `git log --all` for the day, from local midnight, author = the repo's `user.email`, across every repo found under `roots` (2 levels deep). |
+| Pushes | `update by push` entries in the remote-tracking reflogs for the day. Only pushes made from that machine are counted. |
+| PRs | Counted on the server through the GitHub search API. Needs a GitHub token on the Team page and a GitHub username in the dev's settings, filled in automatically when the `gh` tool is logged in; shown as `n/a` otherwise. |
 
 ## How it runs
 
 `devpulse serve` and `devpulse dev` run in the background: systemd user services on Linux, launchd agents on macOS, hidden Startup scripts on Windows. One computer can run both. `devpulse tray` is started the same way with your desktop. The job records your PATH so it can find opencode and git; run setup again if that changes.
 
-Team reports are stored as `<data_dir>/<date>/<name>.json`, and a dev's own copies in `~/.local/share/devpulse/my-reports`.
+Team reports are stored as `<data_dir>/<date>/<name>@<computer>.json`, and a dev's own copies in `~/.local/share/devpulse/my-reports`.
 
 ## Config reference
 
@@ -122,7 +124,7 @@ Set `"listen": "127.0.0.1:7777"`, restart the dashboard, and open it at the http
 
 ## Releases
 
-Pushing a tag like `v0.1.0` (or `v0.1.0-rc2` for a pre-release) runs `.github/workflows/release.yml`. It tests the code, builds binaries for Linux, macOS and Windows on amd64 and arm64, and publishes them with `checksums.txt` to a GitHub release. The installers download from there.
+Pushing a tag like `v0.1.0` (or `v0.1.0-rc2` for a pre-release) runs `.github/workflows/release.yml`. It tests the code, builds binaries for Linux, macOS and Windows on amd64 and arm64, and publishes them with `checksums.txt` to a GitHub release. The release notes are that version's section in `CHANGELOG.md`, so add it before tagging. The installers download from there.
 
 To build locally (Go 1.25 or newer):
 

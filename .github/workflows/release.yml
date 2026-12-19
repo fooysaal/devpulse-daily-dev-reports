@@ -16,6 +16,10 @@ jobs:
         with:
           go-version: stable
       - run: go vet ./... && go test ./...
+      - name: Release notes
+        run: |
+          awk -v tag="$GITHUB_REF_NAME" '/^## /{found = ($2 == tag); next} found' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.md has no section for $GITHUB_REF_NAME"; exit 1; }
       - name: Build
         run: |
           mkdir dist
@@ -33,4 +37,4 @@ jobs:
         run: |
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/* --title "devpulse $GITHUB_REF_NAME" --generate-notes $prerelease
+          gh release create "$GITHUB_REF_NAME" dist/* --title "devpulse $GITHUB_REF_NAME" --notes-file notes.md $prerelease
