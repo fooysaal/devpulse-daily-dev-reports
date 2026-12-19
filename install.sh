@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install devpulse and run its setup.
 #   curl -fsSL https://raw.githubusercontent.com/fooysaal/devpulse-daily-dev-reports/main/install.sh | sh
-# With values from your manager:
+# As a dev, with the command from your manager's Team page:
 #   curl -fsSL .../install.sh | sh -s -- -name 'Your Name' -token TOKEN -server http://<manager-ip>:7777
 set -eu
 
@@ -57,6 +57,8 @@ echo
 
 if (: </dev/tty) 2>/dev/null; then
   "$bin_dir/devpulse" setup "$@" </dev/tty
+elif [ $# -gt 0 ]; then
+  "$bin_dir/devpulse" setup "$@"
 else
-  echo "No terminal for questions here. Finish with: $bin_dir/devpulse setup $*"
+  echo "No terminal for questions here. Finish with: $bin_dir/devpulse setup"
 fi

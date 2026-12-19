@@ -30,6 +30,7 @@ func TestClaudeCode(t *testing.T) {
 		`{"type":"user","timestamp":"NOW","sessionId":"s1","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}`,
 		`{"type":"user","timestamp":"NOW","sessionId":"s1","origin":{"kind":"task-notification"},"message":{"role":"user","content":"done"}}`,
 		`{"type":"user","timestamp":"NOW","sessionId":"s1","message":{"role":"user","content":"legacy typed prompt"}}`,
+		`{"type":"user","timestamp":"NOW","sessionId":"s1","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"}}`,
 		`{"type":"user","timestamp":"NOW","sessionId":"s2","message":{"role":"user","content":"<command-name>/clear</command-name>"}}`,
 		`{"type":"assistant","timestamp":"NOW","sessionId":"s1","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000}}}`,
 		`{"type":"assistant","timestamp":"NOW","sessionId":"s1","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000}}}`,
@@ -45,7 +46,7 @@ func TestClaudeCode(t *testing.T) {
 		fill(`{"type":"assistant","timestamp":"NOW","sessionId":"s1","isSidechain":true,"message":{"id":"m3","usage":{"input_tokens":2,"output_tokens":3}}}`, now, earlier),
 	)
 
-	stats := collectClaudeCode([]string{root}, since)
+	stats := collectClaudeCode([]string{root}, period{since, now.Add(time.Minute)})
 	if stats == nil {
 		t.Fatal("Claude Code not detected")
 	}
@@ -55,7 +56,7 @@ func TestClaudeCode(t *testing.T) {
 	if got := stats.Tokens; got.Input != 12 || got.Output != 8 || got.Cache.Write != 100 || got.Cache.Read != 1000 {
 		t.Errorf("tokens = %+v", got)
 	}
-	if collectClaudeCode([]string{t.TempDir()}, since) != nil {
+	if collectClaudeCode([]string{t.TempDir()}, period{since, now.Add(time.Minute)}) != nil {
 		t.Error("detected Claude Code without a projects dir")
 	}
 }
@@ -79,7 +80,7 @@ func TestCodex(t *testing.T) {
 	writeFile(t, filepath.Join(home, "sessions", "2026", "12", "05", "rollout-idle.jsonl"),
 		fill(`{"timestamp":"EARLIER","type":"event_msg","payload":{"type":"user_message","message":"old"}}`, now, earlier))
 
-	stats := collectCodex([]string{home}, since)
+	stats := collectCodex([]string{home}, period{since, now.Add(time.Minute)})
 	if stats == nil {
 		t.Fatal("Codex not detected")
 	}
@@ -114,7 +115,7 @@ func TestGemini(t *testing.T) {
 	writeFile(t, filepath.Join(tmp, "app", "logs.json"),
 		fill(`{"messages":[{"id":"x","timestamp":"NOW","type":"user"}]}`, now, earlier))
 
-	stats := collectGemini(tmp, since)
+	stats := collectGemini(tmp, period{since, now.Add(time.Minute)})
 	if stats == nil {
 		t.Fatal("Gemini CLI not detected")
 	}

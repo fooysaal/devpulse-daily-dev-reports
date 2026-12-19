@@ -22,6 +22,15 @@ type Tokens struct {
 	} `json:"cache"`
 }
 
+type period struct {
+	start time.Time
+	end   time.Time
+}
+
+func (p period) contains(t time.Time) bool {
+	return !t.Before(p.start) && t.Before(p.end)
+}
+
 type AgentStats struct {
 	Name     string  `json:"name"`
 	Sessions int     `json:"sessions"`
@@ -68,14 +77,14 @@ func anySubdir(roots []string, subdirs ...string) bool {
 	return false
 }
 
-func collectAgents(since time.Time) []AgentStats {
+func collectAgents(day period) []AgentStats {
 	home, _ := os.UserHomeDir()
 	agents := []AgentStats{}
 	for _, agent := range []*AgentStats{
-		collectOpenCode(since),
-		collectClaudeCode(claudeRoots(home), since),
-		collectCodex(codexHomes(home), since),
-		collectGemini(filepath.Join(home, ".gemini", "tmp"), since),
+		collectOpenCode(day),
+		collectClaudeCode(claudeRoots(home), day),
+		collectCodex(codexHomes(home), day),
+		collectGemini(filepath.Join(home, ".gemini", "tmp"), day),
 	} {
 		if agent != nil && (agent.Sessions > 0 || agent.Prompts > 0 || agent.Note != "") {
 			agents = append(agents, *agent)
@@ -84,19 +93,26 @@ func collectAgents(since time.Time) []AgentStats {
 	return agents
 }
 
-func collectOpenCode(since time.Time) *AgentStats {
+func collectOpenCode(day period) *AgentStats {
 	if _, err := exec.LookPath("opencode"); err != nil {
 		return nil
 	}
 
-	stats := AgentStats{}
-	if out, err := run("", "opencode", "stats", "--days", "0", "--cost", "--json"); err == nil && json.Unmarshal([]byte(out), &stats) == nil {
-		stats.Name = "OpenCode"
-		return &stats
+	if time.Now().Before(day.end) {
+		stats := AgentStats{}
+		if out, err := run("", "opencode", "stats", "--days", "0", "--cost", "--json"); err == nil && json.Unmarshal([]byte(out), &stats) == nil {
+			stats.Name = "OpenCode"
+			return &stats
+		}
 	}
 
-	// `opencode stats` is undocumented; this experimental endpoint is the documented fallback.
-	path := fmt.Sprintf("/api/experimental/session/stats?from=%d&tools=none", since.UnixMilli())
+	// `opencode stats` is undocumented; this experimental endpoint is the documented fallback, and the only one that can report a past day.
+	// It rejects an end time in the future.
+	end := day.end
+	if now := time.Now(); now.Before(end) {
+		end = now
+	}
+	path := fmt.Sprintf("/api/experimental/session/stats?from=%d&to=%d&tools=none", day.start.UnixMilli(), end.UnixMilli())
 	var wrapped struct {
 		Data *AgentStats `json:"data"`
 	}
@@ -129,6 +145,7 @@ type claudeRecord struct {
 	SessionID   string    `json:"sessionId"`
 	IsSidechain bool      `json:"isSidechain"`
 	IsMeta      bool      `json:"isMeta"`
+	IsSummary   bool      `json:"isCompactSummary"`
 	Origin      *struct {
 		Kind string `json:"kind"`
 	} `json:"origin"`
@@ -139,14 +156,14 @@ type claudeRecord struct {
 	} `json:"message"`
 }
 
-func collectClaudeCode(roots []string, since time.Time) *AgentStats {
+func collectClaudeCode(roots []string, day period) *AgentStats {
 	var files []string
 	installed := false
 	for _, root := range roots {
 		projects := filepath.Join(strings.TrimSpace(root), "projects")
 		if isDir(projects) {
 			installed = true
-			files = append(files, recentFiles(projects, since, ".jsonl")...)
+			files = append(files, recentFiles(projects, day.start, ".jsonl")...)
 		}
 	}
 	if !installed {
@@ -159,7 +176,7 @@ func collectClaudeCode(roots []string, since time.Time) *AgentStats {
 	for _, path := range files {
 		readLines(path, func(line []byte) {
 			var record claudeRecord
-			if json.Unmarshal(line, &record) != nil || record.Timestamp.Before(since) {
+			if json.Unmarshal(line, &record) != nil || !day.contains(record.Timestamp) {
 				return
 			}
 			switch record.Type {
@@ -190,7 +207,7 @@ func collectClaudeCode(roots []string, since time.Time) *AgentStats {
 }
 
 func isClaudePrompt(record claudeRecord) bool {
-	if record.IsSidechain || record.IsMeta {
+	if record.IsSidechain || record.IsMeta || record.IsSummary {
 		return false
 	}
 	if record.Origin != nil {
@@ -227,7 +244,7 @@ type codexRecord struct {
 	} `json:"payload"`
 }
 
-func collectCodex(homes []string, since time.Time) *AgentStats {
+func collectCodex(homes []string, day period) *AgentStats {
 	var files []string
 	installed := false
 	for _, home := range homes {
@@ -235,7 +252,7 @@ func collectCodex(homes []string, since time.Time) *AgentStats {
 		for _, dir := range []string{"sessions", "archived_sessions"} {
 			if isDir(filepath.Join(home, dir)) {
 				installed = true
-				files = append(files, recentFiles(filepath.Join(home, dir), since, ".jsonl")...)
+				files = append(files, recentFiles(filepath.Join(home, dir), day.start, ".jsonl")...)
 			}
 		}
 	}
@@ -250,19 +267,19 @@ func collectCodex(homes []string, since time.Time) *AgentStats {
 		prompts := 0
 		readLines(path, func(line []byte) {
 			var record codexRecord
-			if json.Unmarshal(line, &record) != nil || record.Type != "event_msg" {
+			if json.Unmarshal(line, &record) != nil || record.Type != "event_msg" || !record.Timestamp.Before(day.end) {
 				return
 			}
 			switch record.Payload.Type {
 			case "user_message":
-				if !record.Timestamp.Before(since) {
+				if day.contains(record.Timestamp) {
 					prompts++
 				}
 			case "token_count":
 				if record.Payload.Info == nil || record.Payload.Info.TotalTokenUsage == nil {
 					return
 				}
-				if record.Timestamp.Before(since) {
+				if record.Timestamp.Before(day.start) {
 					beforeToday = *record.Payload.Info.TotalTokenUsage
 				} else {
 					latest = *record.Payload.Info.TotalTokenUsage
@@ -301,13 +318,13 @@ type geminiMessage struct {
 	} `json:"tokens"`
 }
 
-func collectGemini(tmpDir string, since time.Time) *AgentStats {
+func collectGemini(tmpDir string, day period) *AgentStats {
 	if !isDir(tmpDir) {
 		return nil
 	}
 
 	stats := &AgentStats{Name: "Gemini CLI"}
-	for _, path := range recentFiles(tmpDir, since, ".jsonl", ".json") {
+	for _, path := range recentFiles(tmpDir, day.start, ".jsonl", ".json") {
 		if !strings.Contains(filepath.ToSlash(path), "/chats/") {
 			continue
 		}
@@ -316,7 +333,7 @@ func collectGemini(tmpDir string, since time.Time) *AgentStats {
 		// ponytail: ignores $rewindTo/$patch records, so rewound turns still count; replay them if numbers drift
 		active := false
 		for _, message := range geminiMessages(path) {
-			if message.Timestamp.Before(since) {
+			if !day.contains(message.Timestamp) {
 				continue
 			}
 			switch {

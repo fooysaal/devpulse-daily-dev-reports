@@ -25,6 +25,10 @@ type Config struct {
 	Token  string   `json:"token,omitempty"`
 	Roots  []string `json:"roots,omitempty"`
 
+	Machine   string `json:"machine,omitempty"`
+	DevListen string `json:"dev_listen,omitempty"`
+
+	Managers          map[string]string `json:"managers,omitempty"`
 	Tokens            map[string]string `json:"tokens,omitempty"`
 	Listen            string            `json:"listen,omitempty"`
 	DataDir           string            `json:"data_dir,omitempty"`
@@ -50,11 +54,23 @@ type Report struct {
 	Pushes  int          `json:"pushes"`
 	PRs     *int         `json:"prs"`
 	Repos   []RepoStats  `json:"repos"`
+
+	Machine  string    `json:"machine,omitempty"`
+	Note     string    `json:"note,omitempty"`
+	SyncedAt time.Time `json:"synced_at,omitzero"`
 }
 
-const commandTimeout = 60 * time.Second
+const (
+	commandTimeout    = 60 * time.Second
+	configLockTimeout = 5 * time.Second
+)
 
 var version = "dev"
+
+var (
+	errAccessRemoved  = errors.New("the team dashboard doesn't recognise your token; ask your manager for a new setup command")
+	errReportRejected = errors.New("the team dashboard rejected the report")
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -63,8 +79,8 @@ func main() {
 	command := os.Args[1]
 	flags := flag.NewFlagSet(command, flag.ExitOnError)
 	configPath := flags.String("config", defaultConfigPath(), "config file")
-	addr := flags.String("addr", "", "listen address (serve), default from config or :7777")
-	dataDir := flags.String("data", "", "reports directory (serve), default from config")
+	addr := flags.String("addr", "", "listen address (serve, dev)")
+	dataDir := flags.String("data", "", "reports directory (serve, dev, send)")
 	name := flags.String("name", "", "your name (setup)")
 	server := flags.String("server", "", "manager URL (setup)")
 	token := flags.String("token", "", "your token from the manager (setup)")
@@ -76,7 +92,7 @@ func main() {
 	}
 
 	config, err := loadConfig(*configPath)
-	if command == "setup" && errors.Is(err, fs.ErrNotExist) {
+	if (command == "setup" || command == "show") && errors.Is(err, fs.ErrNotExist) {
 		err = nil
 	}
 	if err != nil {
@@ -89,25 +105,28 @@ func main() {
 			config.Name = *name
 		}
 		if *server != "" {
-			config.Server = *server
+			config.Server = normalizeServer(*server)
 		}
 		if *token != "" {
 			config.Token = *token
 		}
-		if err := setup(config, *configPath); err != nil {
+		joinRequested := *server != "" || *token != ""
+		if err := setup(config, *configPath, joinRequested); err != nil {
 			fail(err)
 		}
 	case "show":
 		fmt.Print(formatReport(collect(config, time.Now())))
 	case "send":
-		report := collect(config, time.Now())
+		report, err := syncReports(config, expandHome(firstNonEmpty(*dataDir, defaultDataDir("my-reports"))), time.Now())
 		fmt.Print(formatReport(report))
-		if err := send(config, report); err != nil {
+		if err != nil {
 			fail(err)
 		}
 		fmt.Println("sent to", config.Server)
+	case "dev":
+		fail(serveDev(*configPath, firstNonEmpty(*addr, config.DevListen, devAddress), expandHome(firstNonEmpty(*dataDir, defaultDataDir("my-reports")))))
 	case "serve":
-		fail(serve(config, firstNonEmpty(*addr, config.Listen, ":7777"), expandHome(firstNonEmpty(*dataDir, config.DataDir, defaultDataDir()))))
+		fail(serve(*configPath, firstNonEmpty(*addr, config.Listen, defaultListen), expandHome(firstNonEmpty(*dataDir, config.DataDir, defaultDataDir("reports")))))
 	default:
 		usage()
 	}
@@ -116,9 +135,10 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: devpulse <command> [-config file]
 
-  setup    interactive setup for a dev, the manager, or both
-  show     preview today's report
-  send     send today's report to the manager
+  setup    create the team dashboard, or join one with -name -token -server
+  show     preview today's report, sends nothing
+  send     sync your reports to the team dashboard now
+  dev      run your personal dashboard and automatic sync [-addr 127.0.0.1:7778]
   serve    run the team dashboard [-addr :7777] [-data dir]
   version  print the version`)
 	os.Exit(2)
@@ -137,12 +157,12 @@ func defaultConfigPath() string {
 	return filepath.Join(dir, "devpulse.json")
 }
 
-func defaultDataDir() string {
+func defaultDataDir(name string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "reports"
+		return name
 	}
-	return filepath.Join(home, ".local", "share", "devpulse", "reports")
+	return filepath.Join(home, ".local", "share", "devpulse", name)
 }
 
 func firstNonEmpty(values ...string) string {
@@ -166,23 +186,99 @@ func loadConfig(path string) (Config, error) {
 	return config, nil
 }
 
-func collect(config Config, now time.Time) Report {
-	since := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	report := Report{
-		Name:   config.Name,
-		GitHub: config.GitHub,
-		Date:   since.Format(time.DateOnly),
-		Since:  since,
-		SentAt: now,
-		Repos:  []RepoStats{},
+// lockConfig stops the setup, dev and serve processes from overwriting each other's changes to a shared config file.
+func lockConfig(path string) (unlock func(), err error) {
+	lock := path + ".lock"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
 	}
-	report.Agents = collectAgents(since)
+	deadline := time.Now().Add(configLockTimeout)
+	for {
+		file, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			file.Close()
+			return func() { os.Remove(lock) }, nil
+		}
+		if !errors.Is(err, fs.ErrExist) && !errors.Is(err, fs.ErrPermission) {
+			return nil, err
+		}
+		if info, statErr := os.Stat(lock); statErr == nil && time.Since(info.ModTime()) > configLockTimeout {
+			os.Remove(lock)
+		} else if time.Now().After(deadline) {
+			return nil, fmt.Errorf("could not lock the config file: %w", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// updateConfig re-reads the file before changing it, because the dev and manager sides can share one config.
+func updateConfig(path string, change func(*Config) error) error {
+	unlock, err := lockConfig(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	config, err := loadConfig(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := change(&config); err != nil {
+		return err
+	}
+	return saveConfig(path, config)
+}
+
+func saveConfig(path string, config Config) error {
+	return writeJSON(path, config)
+}
+
+func writeJSON(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	_, writeErr := temp.Write(append(data, '\n'))
+	if err := errors.Join(writeErr, temp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), path)
+}
+
+func collect(config Config, now time.Time) Report {
+	return collectDay(config, dayOf(now), now)
+}
+
+func dayOf(t time.Time) period {
+	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	return period{start: start, end: start.AddDate(0, 0, 1)}
+}
+
+func collectDay(config Config, day period, now time.Time) Report {
+	report := Report{
+		Name:    config.Name,
+		GitHub:  config.GitHub,
+		Machine: config.Machine,
+		Date:    day.start.Format(time.DateOnly),
+		Since:   day.start,
+		SentAt:  now,
+		Repos:   []RepoStats{},
+	}
+	report.Agents = collectAgents(day)
 
 	for _, repo := range findRepos(config.Roots) {
 		stats := RepoStats{
 			Name:    filepath.Base(repo),
-			Commits: countCommits(repo, since),
-			Pushes:  countPushes(repo, since),
+			Commits: countCommits(repo, day),
+			Pushes:  countPushes(repo, day),
 		}
 		if stats.Commits == 0 && stats.Pushes == 0 {
 			continue
@@ -205,8 +301,7 @@ func run(dir string, name string, args ...string) (string, error) {
 
 func findRepos(roots []string) []string {
 	if len(roots) == 0 {
-		home, _ := os.UserHomeDir()
-		roots = []string{home}
+		roots = detectRepoRoots()
 	}
 	seen := map[string]bool{}
 	var repos []string
@@ -236,21 +331,21 @@ func expandHome(path string) string {
 	return path
 }
 
-func countCommits(repo string, since time.Time) int {
+func countCommits(repo string, day period) int {
 	email, err := run(repo, "git", "config", "user.email")
 	email = strings.TrimSpace(email)
 	if err != nil || email == "" {
 		return 0
 	}
 	out, err := run(repo, "git", "log", "--exclude=refs/stash", "--all", "--fixed-strings",
-		"--author=<"+email+">", "--since="+since.Format(time.RFC3339), "--format=%H")
+		"--author=<"+email+">", "--since="+day.start.Format(time.RFC3339), "--until="+day.end.Add(-time.Second).Format(time.RFC3339), "--format=%H")
 	if err != nil {
 		return 0
 	}
 	return len(strings.Fields(out))
 }
 
-func countPushes(repo string, since time.Time) int {
+func countPushes(repo string, day period) int {
 	refs, err := run(repo, "git", "for-each-ref", "--format=%(refname)", "refs/remotes")
 	if err != nil {
 		return 0
@@ -262,7 +357,7 @@ func countPushes(repo string, since time.Time) int {
 			continue
 		}
 		for _, line := range strings.Split(out, "\n") {
-			if strings.Contains(line, "update by push") && reflogTime(line) >= since.Unix() {
+			if strings.Contains(line, "update by push") && day.contains(time.Unix(reflogTime(line), 0)) {
 				pushes++
 			}
 		}
@@ -300,10 +395,13 @@ func send(config Config, report Report) error {
 		return err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("server answered %s", response.Status)
+	switch response.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusUnauthorized:
+		return errAccessRemoved
 	}
-	return nil
+	return fmt.Errorf("%w: %s", errReportRejected, response.Status)
 }
 
 func formatReport(report Report) string {
@@ -323,9 +421,23 @@ func formatReport(report Report) string {
 	}
 	fmt.Fprintf(&b, "Git:\n  Commits today: %d   Pushes: %d   PRs: %s\n", report.Commits, report.Pushes, prCount(report.PRs))
 	for _, repo := range report.Repos {
-		fmt.Fprintf(&b, "  - %s: %d commits, %d pushes\n", repo.Name, repo.Commits, repo.Pushes)
+		fmt.Fprintf(&b, "  - %s: %s\n", repo.Name, repoSummary(repo))
+	}
+	if report.Note != "" {
+		fmt.Fprintf(&b, "Note: %s\n", report.Note)
 	}
 	return b.String()
+}
+
+func repoSummary(repo RepoStats) string {
+	return countOf(repo.Commits, "commit", "commits") + ", " + countOf(repo.Pushes, "push", "pushes")
+}
+
+func countOf(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return strconv.Itoa(n) + " " + many
 }
 
 func prCount(prs *int) string {

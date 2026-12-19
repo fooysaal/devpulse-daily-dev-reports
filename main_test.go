@@ -36,13 +36,16 @@ func TestGitCounts(t *testing.T) {
 	if repos := findRepos([]string{root}); len(repos) != 1 || repos[0] != repo {
 		t.Fatalf("findRepos = %v, want [%s]", repos, repo)
 	}
-	if got := countCommits(repo, midnight); got != 2 {
+	if got := countCommits(repo, period{midnight, time.Now().Add(time.Minute)}); got != 2 {
 		t.Errorf("countCommits = %d, want 2", got)
 	}
-	if got := countPushes(repo, midnight); got != 1 {
+	if got := countPushes(repo, period{midnight, time.Now().Add(time.Minute)}); got != 1 {
 		t.Errorf("countPushes = %d, want 1", got)
 	}
-	if got := countPushes(repo, time.Now().Add(time.Hour)); got != 0 {
+	if got := countPushes(repo, period{time.Now().Add(time.Hour), time.Now().Add(2 * time.Hour)}); got != 0 {
 		t.Errorf("countPushes after the push = %d, want 0", got)
+	}
+	if got := countCommits(repo, period{midnight, time.Now().Add(-time.Hour)}); got != 0 {
+		t.Errorf("countCommits before the commits = %d, want 0", got)
 	}
 }

@@ -3,21 +3,27 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 const (
@@ -25,7 +31,11 @@ const (
 	installPowerShellURL = "https://raw.githubusercontent.com/fooysaal/devpulse-daily-dev-reports/main/install.ps1"
 )
 
-var input = bufio.NewReader(os.Stdin)
+var (
+	input = bufio.NewReader(os.Stdin)
+	// PowerShell ends a quoted string at curly single quotes too, as in O’Brien.
+	powershellQuotes = regexp.MustCompile(`['‘’‚‛]`)
+)
 
 func readAnswer() string {
 	line, _ := input.ReadString('\n')
@@ -44,236 +54,236 @@ func ask(question, fallback string) string {
 	return fallback
 }
 
-func confirm(question string, fallback bool) bool {
-	hint := "y/N"
-	if fallback {
-		hint = "Y/n"
+func setup(config Config, configPath string, joinRequested bool) error {
+	isManager := len(config.Managers)+len(config.Tokens) > 0 || config.DashboardUser != "" || config.Listen != ""
+	isDev := config.Server != "" && config.Token != ""
+	if !joinRequested && isDev && !isManager {
+		fmt.Println("This computer already sends reports to", config.Server)
+		answer := ask("Create a separate team dashboard on this computer too? y/n", "n")
+		joinRequested = !strings.HasPrefix(strings.ToLower(answer), "y")
 	}
-	fmt.Printf("%s [%s]: ", question, hint)
-	answer := strings.ToLower(readAnswer())
-	if answer == "" {
-		return fallback
+	if joinRequested {
+		return setupDev(config, configPath)
 	}
-	return strings.HasPrefix(answer, "y")
+	return setupManager(config, configPath)
 }
 
-func setup(config Config, configPath string) error {
-	fmt.Printf("devpulse %s setup. Press Enter to accept the value in [brackets].\n\n", version)
+func setupManager(config Config, configPath string) error {
+	fmt.Printf("devpulse %s: let's create your team dashboard.\n", version)
+	fmt.Println("Choose the login you'll use to open it.")
+	if err := hashOldLogin(&config); err != nil {
+		return err
+	}
+	name, err := askLogin(&config)
+	if err != nil {
+		return err
+	}
+	err = updateConfig(configPath, func(current *Config) error {
+		if err := hashOldLogin(current); err != nil {
+			return err
+		}
+		if current.Managers == nil {
+			current.Managers = map[string]string{}
+		}
+		current.Managers[name] = config.Managers[name]
+		current.Listen = firstNonEmpty(current.Listen, defaultListen)
+		current.DataDir = firstNonEmpty(current.DataDir, defaultDataDir("reports"))
+		config = *current
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Println("\nStarting the dashboard...")
+	host, port := listenHost(config.Listen), listenPort(config.Listen)
+	local := "http://" + net.JoinHostPort(firstNonEmpty(host, "localhost"), port)
+	if err := startInBackground("devpulse-serve", "serve", configPath, local); err != nil {
+		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse serve", err)
+	}
+
+	fmt.Printf("\nYour dashboard is ready: %s\n", local)
+	if host == "" {
+		fmt.Printf("From other computers on your network: http://%s\n", net.JoinHostPort(lanIP(), port))
+		fmt.Printf("If other computers can't open it, allow TCP port %s in this computer's firewall.\n", port)
+	}
+	fmt.Printf("Log in as %s, then add your team on the Team page.\n", name)
+	openBrowser(local)
+	return nil
+}
+
+func askLogin(config *Config) (string, error) {
+	suggested := "admin"
+	if names := sortedKeys(config.Managers); len(names) > 0 {
+		suggested = names[0]
+	}
+	name := ask("  Login name", suggested)
+	current, exists := config.Managers[name]
+	if !exists {
+		if err := checkNewName(name, config.Managers); err != nil {
+			return "", err
+		}
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		question := fmt.Sprintf("  Password (at least %d characters)", minPasswordChars)
+		if exists {
+			question += ", or Enter to keep the current one"
+		}
+		password := ask(question, "")
+		if password == "" && current != "" {
+			return name, nil
+		}
+		err := checkPassword(password)
+		if err == nil {
+			return name, setManagerPassword(config, name, password)
+		}
+		fmt.Println("  " + err.Error())
+	}
+	return "", errors.New("no password was set; run devpulse setup to try again")
+}
+
+func setupDev(config Config, configPath string) error {
+	if config.Server == "" || config.Token == "" {
+		return errors.New("the setup command is incomplete; copy the whole command from your manager")
+	}
+	config.Name = firstNonEmpty(config.Name, gitUserName(), currentUserName())
+	config.GitHub = firstNonEmpty(config.GitHub, githubLogin())
+	config.Machine = firstNonEmpty(config.Machine, machineID())
+	config.DevListen = chooseDevAddress(config.DevListen, configPath)
+
+	fmt.Printf("devpulse %s: setting up %s.\n", version, config.Name)
 	if agents := installedAgents(); len(agents) > 0 {
 		fmt.Println("Coding agents found:", strings.Join(agents, ", "))
 	} else {
-		fmt.Println("No supported coding agent found yet (OpenCode, Claude Code, Codex, Gemini CLI). Git activity is still reported.")
-	}
-	fmt.Println()
-
-	isManager := confirm("Run the team dashboard on this machine (manager/lead)?", len(config.Tokens) > 0)
-	if isManager {
-		setupManager(&config)
-	}
-	isDev := confirm("Send your own daily report from this machine?", true)
-	if isDev {
-		if err := setupDev(&config, isManager); err != nil {
-			return err
-		}
-	}
-	if !isManager && !isDev {
-		return errors.New("nothing to set up")
+		fmt.Println("No supported coding agent found yet. Git activity is still reported.")
 	}
 
-	if err := saveConfig(configPath, config); err != nil {
+	fmt.Printf("Sending your first report to %s...\n\n", config.Server)
+	report, err := syncReports(config, defaultDataDir("my-reports"), time.Now())
+	if errors.Is(err, errAccessRemoved) {
 		return err
 	}
-	fmt.Println("\nSaved", configPath)
-
-	if isManager {
-		finishManager(config, configPath)
+	saveErr := updateConfig(configPath, func(current *Config) error {
+		current.Name, current.GitHub, current.Server, current.Token = config.Name, config.GitHub, config.Server, config.Token
+		current.Machine, current.DevListen = config.Machine, config.DevListen
+		return nil
+	})
+	if saveErr != nil {
+		return saveErr
 	}
-	if isDev {
-		finishDev(config, configPath)
+	fmt.Print(formatReport(report))
+	if err != nil {
+		fmt.Println("\nCouldn't send it yet:", err)
+		fmt.Println("It's saved and will be sent automatically once the team dashboard can be reached.")
+	}
+
+	local := "http://localhost:" + listenPort(config.DevListen)
+	if err := startInBackground("devpulse-dev", "dev", configPath, local); err != nil {
+		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse dev", err)
+	}
+	fmt.Printf("\nYou're all set. Your dashboard: %s\nIt syncs every %d minutes while this computer is on.\n", local, int(syncInterval.Minutes()))
+	openBrowser(local)
+	return nil
+}
+
+// machineID stays the same when devpulse is reinstalled, so a computer isn't counted twice.
+func machineID() string {
+	host, _ := os.Hostname()
+	home, _ := os.UserHomeDir()
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(host+"\n"+home)))[:12]
+}
+
+// chooseDevAddress moves to the next port when someone else on a shared computer already uses the usual one.
+func chooseDevAddress(current, configPath string) string {
+	preferred := firstNonEmpty(current, devAddress)
+	host, port, _ := net.SplitHostPort(preferred)
+	first, err := strconv.Atoi(port)
+	if err != nil {
+		return devAddress
+	}
+	for candidate := first; candidate < first+20; candidate++ {
+		address := net.JoinHostPort(host, strconv.Itoa(candidate))
+		listener, err := net.Listen("tcp", address)
+		if err == nil {
+			listener.Close()
+			return address
+		}
+		if checkServer("http://"+address, configPath) == nil {
+			return address
+		}
+	}
+	return preferred
+}
+
+func startInBackground(jobName, command, configPath, address string) error {
+	absoluteConfig, err := filepath.Abs(configPath)
+	if err != nil {
+		return err
+	}
+	if err := installBackgroundJob(jobName, command, absoluteConfig); err != nil {
+		return fmt.Errorf("could not start it in the background: %w", err)
+	}
+	if err := waitForServer(address, absoluteConfig); err != nil {
+		return fmt.Errorf("the dashboard did not start: %w", err)
 	}
 	return nil
 }
 
-func setupManager(config *Config) {
-	fmt.Println("\nTeam dashboard")
-	config.Listen = ask("  Listen address", firstNonEmpty(config.Listen, ":7777"))
-	config.DataDir = expandHome(ask("  Reports folder", firstNonEmpty(config.DataDir, defaultDataDir())))
-	config.DashboardUser = ask("  Dashboard login name", firstNonEmpty(config.DashboardUser, "lead"))
-	config.DashboardPassword = ask("  Dashboard password", firstNonEmpty(config.DashboardPassword, randomSecret(8)))
-	if config.GitHubToken != "" {
-		config.GitHubToken = firstNonEmpty(ask("  GitHub token for PR counts (Enter keeps the current one)", ""), config.GitHubToken)
-	} else {
-		config.GitHubToken = ask("  GitHub token for PR counts (optional, read-only)", "")
-	}
-
-	if config.Tokens == nil {
-		config.Tokens = map[string]string{}
-	}
-	if len(config.Tokens) > 0 {
-		fmt.Println("  Devs already added:", strings.Join(sortedKeys(config.Tokens), ", "))
-	}
-	for {
-		name := ask("  Add a dev by name (Enter when done)", "")
-		if name == "" {
-			return
+func openBrowser(address string) {
+	switch runtime.GOOS {
+	case "linux":
+		if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
+			exec.Command("xdg-open", address).Start()
 		}
-		if _, exists := config.Tokens[name]; exists {
-			fmt.Println("  already added")
-			continue
-		}
-		config.Tokens[name] = randomSecret(24)
+	case "darwin":
+		exec.Command("open", address).Start()
+	case "windows":
+		exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
 	}
 }
 
-func setupDev(config *Config, isManager bool) error {
-	fmt.Println("\nYour daily report")
-	previousName := config.Name
-	config.Name = ask("  Your name", firstNonEmpty(config.Name, gitUserName(), currentUserName()))
-	config.GitHub = ask("  GitHub username, for PR counts (optional)", firstNonEmpty(config.GitHub, githubLogin()))
-
-	if isManager {
-		if previousToken := config.Tokens[previousName]; previousName != config.Name && previousToken != "" && previousToken == config.Token {
-			delete(config.Tokens, previousName)
-			if config.Tokens[config.Name] == "" {
-				config.Tokens[config.Name] = previousToken
-			}
-		}
-		if config.Tokens[config.Name] == "" {
-			config.Tokens[config.Name] = randomSecret(24)
-		}
-		config.Token = config.Tokens[config.Name]
-		config.Server = "http://" + net.JoinHostPort(firstNonEmpty(listenHost(config.Listen), "127.0.0.1"), listenPort(config.Listen))
-	} else {
-		suggested := config.Server
-		if suggested == "" {
-			fmt.Print("  Looking for the team dashboard on your network... ")
-			suggested = discoverServer(2 * time.Second)
-			fmt.Println(firstNonEmpty(suggested, "not found"))
-		}
-		config.Server = ask("  Dashboard address (from your manager)", suggested)
-		config.Token = ask("  Your token (from your manager)", config.Token)
-		if config.Server == "" || config.Token == "" {
-			return errors.New("the dashboard address and your token are required; ask your manager for them")
-		}
+func normalizeServer(address string) string {
+	address = strings.TrimRight(strings.TrimSpace(address), "/")
+	if address == "" {
+		return ""
 	}
-
-	suggestedRoots := config.Roots
-	if len(suggestedRoots) == 0 {
-		suggestedRoots = detectRepoRoots()
+	if !strings.Contains(address, "://") {
+		address = "http://" + address
 	}
-	config.Roots = splitList(ask("  Folders with your git repos (comma-separated)", strings.Join(suggestedRoots, ", ")))
-	fmt.Printf("  %d git repos found\n", len(findRepos(config.Roots)))
+	parsed, err := url.Parse(address)
+	if err != nil || parsed.Scheme != "http" || parsed.Port() != "" || parsed.Hostname() == "" {
+		return address
+	}
+	parsed.Host = net.JoinHostPort(parsed.Hostname(), "7777")
+	return parsed.String()
+}
+
+func checkServer(server, configPath string) error {
+	client := http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get(server + "/health")
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	answer, err := io.ReadAll(io.LimitReader(response.Body, 256))
+	if err != nil {
+		return err
+	}
+	if string(answer) != instanceID(configPath) {
+		return fmt.Errorf("another program is already using %s", server)
+	}
 	return nil
 }
 
-func finishManager(config Config, configPath string) {
-	port := listenPort(config.Listen)
-	if confirm("\nStart the dashboard now and keep it running after reboots?", true) {
-		if err := installBackgroundJob("devpulse-serve", []string{"serve", "-config", configPath}, ""); err != nil {
-			fmt.Println("  Could not set that up:", err)
-			fmt.Println("  Start it yourself with: devpulse serve")
-		} else {
-			fmt.Println("  Dashboard is running.")
-		}
-	}
-
-	host := listenHost(config.Listen)
-	server := "http://" + net.JoinHostPort(firstNonEmpty(host, lanIP()), port)
-	fmt.Printf("\nDashboard: %s  (login %s / %s)\n", server, config.DashboardUser, config.DashboardPassword)
-	if host == "" {
-		fmt.Printf("If a firewall is on, allow TCP port %s and UDP port %d (Ubuntu: sudo ufw allow %s/tcp && sudo ufw allow %d/udp).\n", port, discoveryPort, port, discoveryPort)
-	} else {
-		fmt.Printf("If a firewall is on, allow TCP port %s (Ubuntu: sudo ufw allow %s/tcp).\n", port, port)
-	}
-
-	fmt.Println("\nSend each dev their own setup command:")
-	for _, name := range sortedKeys(config.Tokens) {
-		if name == config.Name && config.Token == config.Tokens[name] {
-			continue
-		}
-		token := config.Tokens[name]
-		fmt.Printf("\n%s\n  Linux/macOS: curl -fsSL %s | sh -s -- -name %s -token %s -server %s\n  Windows:     & ([scriptblock]::Create((irm %s))) -Name %s -Token %s -Server %s\n",
-			name, installScriptURL, shellQuote(name), token, server,
-			installPowerShellURL, powershellQuote(name), token, server)
-	}
-}
-
-func finishDev(config Config, configPath string) {
-	at := ask("\nSend your report automatically every weekday at (HH:MM, or \"no\")", "18:00")
-	if _, err := time.Parse("15:04", at); err == nil {
-		if err := installBackgroundJob("devpulse", []string{"send", "-config", configPath}, at); err != nil {
-			fmt.Println("  Could not schedule it:", err)
-		} else {
-			fmt.Println("  Scheduled for weekdays at", at)
-		}
-	} else if strings.ToLower(at) != "no" {
-		fmt.Println("  Not a valid time, skipping the schedule. Run setup again to add it.")
-	}
-
-	if !confirm("Send today's report now to test the connection?", true) {
-		return
-	}
-	report := collect(config, time.Now())
+func waitForServer(server, configPath string) error {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		if err = send(config, report); err == nil {
-			break
+	for attempt := 0; attempt < 5; attempt++ {
+		if err = checkServer(server, configPath); err == nil {
+			return nil
 		}
 		time.Sleep(time.Second)
 	}
-	if err != nil {
-		fmt.Println("  Sending failed:", err)
-		fmt.Println("  Check the dashboard address and token, then try: devpulse send")
-		return
-	}
-	fmt.Print("\n", formatReport(report))
-	fmt.Println("Sent. You're all set.")
-}
-
-func saveConfig(path string, config Config) error {
-	data, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
-}
-
-func discoverServer(timeout time.Duration) string {
-	conn, err := net.ListenPacket("udp4", ":0")
-	if err != nil {
-		return ""
-	}
-	defer conn.Close()
-	for _, broadcast := range broadcastAddresses() {
-		conn.WriteTo([]byte(discoveryQuestion), &net.UDPAddr{IP: broadcast, Port: discoveryPort})
-	}
-	conn.SetReadDeadline(time.Now().Add(timeout))
-	buffer := make([]byte, 64)
-	n, from, err := conn.ReadFrom(buffer)
-	if err != nil {
-		return ""
-	}
-	port, ok := strings.CutPrefix(string(buffer[:n]), discoveryAnswer)
-	sender, isUDP := from.(*net.UDPAddr)
-	if _, err := strconv.Atoi(port); !ok || !isUDP || err != nil {
-		return ""
-	}
-	return "http://" + net.JoinHostPort(sender.IP.String(), port)
-}
-
-func broadcastAddresses() []net.IP {
-	addresses := []net.IP{net.IPv4bcast}
-	for _, network := range privateNetworks() {
-		broadcast := make(net.IP, 4)
-		for i := range broadcast {
-			broadcast[i] = network.IP[i] | ^network.Mask[i]
-		}
-		addresses = append(addresses, broadcast)
-	}
-	return addresses
+	return err
 }
 
 func privateNetworks() []*net.IPNet {
@@ -363,16 +373,6 @@ func currentUserName() string {
 	return name
 }
 
-func splitList(text string) []string {
-	var items []string
-	for _, item := range strings.Split(text, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			items = append(items, item)
-		}
-	}
-	return items
-}
-
 func sortedKeys(values map[string]string) []string {
 	keys := make([]string, 0, len(values))
 	for key := range values {
@@ -393,7 +393,7 @@ func shellQuote(text string) string {
 }
 
 func powershellQuote(text string) string {
-	return "'" + strings.ReplaceAll(text, "'", "''") + "'"
+	return "'" + powershellQuotes.ReplaceAllString(text, "$0$0") + "'"
 }
 
 func runCommand(name string, args ...string) error {
@@ -404,20 +404,18 @@ func runCommand(name string, args ...string) error {
 	return nil
 }
 
-// installBackgroundJob runs devpulse with args every weekday at dailyAt (HH:MM),
-// or keeps it running from login onward when dailyAt is empty.
-func installBackgroundJob(name string, args []string, dailyAt string) error {
+func installBackgroundJob(name, command, configPath string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	switch runtime.GOOS {
 	case "linux":
-		return installSystemdJob(name, exe, args, dailyAt)
+		return installSystemdService(name, exe, command, configPath)
 	case "darwin":
-		return installLaunchdJob(name, exe, args, dailyAt)
+		return installLaunchdAgent(name, exe, command, configPath)
 	case "windows":
-		return installScheduledTask(name, exe, args, dailyAt)
+		return installStartupScript(name, exe, command, configPath)
 	}
 	return fmt.Errorf("automatic start isn't supported on %s", runtime.GOOS)
 }
@@ -427,7 +425,7 @@ func systemdQuote(text string) string {
 	return `"` + text + `"`
 }
 
-func installSystemdJob(name, exe string, args []string, dailyAt string) error {
+func installSystemdService(name, exe, command, configPath string) error {
 	configDir, err := os.UserConfigDir()
 	if err != nil {
 		return err
@@ -436,41 +434,36 @@ func installSystemdJob(name, exe string, args []string, dailyAt string) error {
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		return err
 	}
-
-	command := []string{systemdQuote(exe)}
-	for _, arg := range args {
-		command = append(command, systemdQuote(arg))
+	if command == "dev" {
+		removeOldDailyTimer(unitDir)
 	}
-	// Timers and services start with a minimal PATH; keep the user's so opencode, git and gh are found.
-	service := fmt.Sprintf("[Unit]\nDescription=%s\n\n[Service]\nEnvironment=%s\nExecStart=%s\n",
-		name, systemdQuote("PATH="+os.Getenv("PATH")), strings.Join(command, " "))
 
+	// Services start with a minimal PATH; keep the user's so opencode, git and gh are found.
+	service := fmt.Sprintf("[Unit]\nDescription=%s\n\n[Service]\nEnvironment=%s\nExecStart=%s %s -config %s\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+		name, systemdQuote("PATH="+os.Getenv("PATH")), systemdQuote(exe), command, systemdQuote(configPath))
 	unit := name + ".service"
-	if dailyAt == "" {
-		service += "Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
-	} else {
-		service += "Type=oneshot\n"
-		timer := fmt.Sprintf("[Unit]\nDescription=%s schedule\n\n[Timer]\nOnCalendar=Mon..Fri %s\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n", name, dailyAt)
-		if err := os.WriteFile(filepath.Join(unitDir, name+".timer"), []byte(timer), 0o644); err != nil {
-			return err
-		}
-		unit = name + ".timer"
-	}
-	if err := os.WriteFile(filepath.Join(unitDir, name+".service"), []byte(service), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(unitDir, unit), []byte(service), 0o644); err != nil {
 		return err
 	}
-
 	for _, step := range [][]string{{"daemon-reload"}, {"enable", unit}, {"restart", unit}} {
 		if err := runCommand("systemctl", append([]string{"--user"}, step...)...); err != nil {
 			return err
 		}
 	}
-	if dailyAt == "" {
-		if err := runCommand("loginctl", "enable-linger"); err != nil {
-			fmt.Println("  Note: it stops when you log out. To keep it running, ask an admin to run: sudo loginctl enable-linger", currentUserName())
-		}
+	if err := runCommand("loginctl", "enable-linger"); err != nil {
+		fmt.Println("  Note: it stops when you log out. To keep it running, ask an admin to run: sudo loginctl enable-linger", currentUserName())
 	}
 	return nil
+}
+
+func removeOldDailyTimer(unitDir string) {
+	timer := filepath.Join(unitDir, "devpulse.timer")
+	if _, err := os.Stat(timer); err != nil {
+		return
+	}
+	exec.Command("systemctl", "--user", "disable", "--now", "devpulse.timer").Run()
+	os.Remove(timer)
+	os.Remove(filepath.Join(unitDir, "devpulse.service"))
 }
 
 func plistString(text string) string {
@@ -479,62 +472,76 @@ func plistString(text string) string {
 	return "<string>" + escaped.String() + "</string>"
 }
 
-func installLaunchdJob(name, exe string, args []string, dailyAt string) error {
+func installLaunchdAgent(name, exe, command, configPath string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	label := "local." + name
-	path := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
-
-	var plist strings.Builder
-	plist.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
-	plist.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
-	plist.WriteString("<plist version=\"1.0\"><dict>\n<key>Label</key>" + plistString(label) + "\n<key>ProgramArguments</key><array>" + plistString(exe))
-	for _, arg := range args {
-		plist.WriteString(plistString(arg))
-	}
-	plist.WriteString("</array>\n<key>EnvironmentVariables</key><dict><key>PATH</key>" + plistString(os.Getenv("PATH")) + "</dict>\n")
-	if dailyAt == "" {
-		plist.WriteString("<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n")
-	} else {
-		at, err := time.Parse("15:04", dailyAt)
-		if err != nil {
-			return err
-		}
-		plist.WriteString("<key>StartCalendarInterval</key><array>")
-		for weekday := 1; weekday <= 5; weekday++ {
-			fmt.Fprintf(&plist, "<dict><key>Weekday</key><integer>%d</integer><key>Hour</key><integer>%d</integer><key>Minute</key><integer>%d</integer></dict>", weekday, at.Hour(), at.Minute())
-		}
-		plist.WriteString("</array>\n")
-	}
-	plist.WriteString("</dict></plist>\n")
-
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, []byte(plist.String()), 0o644); err != nil {
+	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
 		return err
 	}
 	domain := "gui/" + strconv.Itoa(os.Getuid())
+	oldDaily := filepath.Join(agentsDir, "local.devpulse.plist")
+	if _, err := os.Stat(oldDaily); err == nil && command == "dev" {
+		exec.Command("launchctl", "bootout", domain, oldDaily).Run()
+		os.Remove(oldDaily)
+	}
+
+	label := "local." + name
+	path := filepath.Join(agentsDir, label+".plist")
+	plist := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key>` + plistString(label) + `
+<key>ProgramArguments</key><array>` + plistString(exe) + plistString(command) + plistString("-config") + plistString(configPath) + `</array>
+<key>EnvironmentVariables</key><dict><key>PATH</key>` + plistString(os.Getenv("PATH")) + `</dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+</dict></plist>
+`
+	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
+		return err
+	}
 	exec.Command("launchctl", "bootout", domain, path).Run()
 	return runCommand("launchctl", "bootstrap", domain, path)
 }
 
-func installScheduledTask(name, exe string, args []string, dailyAt string) error {
-	command := []string{`"` + exe + `"`}
-	for _, arg := range args {
-		if strings.ContainsAny(arg, " \t") {
-			arg = `"` + arg + `"`
-		}
-		command = append(command, arg)
+// installStartupScript uses the Startup folder because a logon task can need an administrator,
+// and a script because starting the exe directly would leave a console window open.
+func installStartupScript(name, exe, command, configPath string) error {
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return err
 	}
-	create := []string{"/create", "/f", "/tn", name, "/tr", strings.Join(command, " ")}
-	if dailyAt == "" {
-		if err := runCommand("schtasks", append(create, "/sc", "onlogon")...); err != nil {
-			return fmt.Errorf("%w (starting at logon may need an administrator terminal)", err)
-		}
-		return runCommand("schtasks", "/run", "/tn", name)
+	startupDir := filepath.Join(configDir, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+	if err := os.MkdirAll(startupDir, 0o755); err != nil {
+		return err
 	}
-	return runCommand("schtasks", append(create, "/sc", "weekly", "/d", "MON,TUE,WED,THU,FRI", "/st", dailyAt)...)
+	oldTask := name
+	if command == "dev" {
+		oldTask = "devpulse"
+	}
+	exec.Command("schtasks", "/delete", "/f", "/tn", oldTask).Run()
+	stopRunning := fmt.Sprintf("Get-CimInstance Win32_Process -Filter \"Name='devpulse.exe'\" | Where-Object { $_.ProcessId -ne %d -and $_.CommandLine -like '* %s -config *' } | ForEach-Object { Stop-Process -Force -Id $_.ProcessId }", os.Getpid(), command)
+	exec.Command("powershell", "-NoProfile", "-Command", stopRunning).Run()
+
+	path := filepath.Join(startupDir, name+".vbs")
+	if err := os.WriteFile(path, utf16File(startupScript(exe, command, configPath)), 0o644); err != nil {
+		return err
+	}
+	return runCommand("wscript", path)
+}
+
+func startupScript(exe, command, configPath string) string {
+	return fmt.Sprintf("CreateObject(\"WScript.Shell\").Run \"\"\"%s\"\" %s -config \"\"%s\"\"\", 0, False\r\n", exe, command, configPath)
+}
+
+// utf16File encodes text the way Windows Script Host needs to read paths with non-English letters.
+func utf16File(text string) []byte {
+	encoded := []byte{0xFF, 0xFE}
+	for _, unit := range utf16.Encode([]rune(text)) {
+		encoded = binary.LittleEndian.AppendUint16(encoded, unit)
+	}
+	return encoded
 }

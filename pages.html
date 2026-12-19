@@ -1,0 +1,261 @@
+{{define "head"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}} · devpulse</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f6f6f5; --surface: #ffffff; --line: #e2e2e0; --text: #191919; --muted: #666666;
+    --accent: #2370cd; --on-accent: #ffffff; --prompts: #257de0; --commits: #f47230;
+    --bad: #b3261e; --bad-surface: #fdecea;
+    font-family: system-ui, sans-serif; line-height: 1.5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #101010; --surface: #191919; --line: #333333; --text: #efefef; --muted: #9c9c9c;
+      --accent: #84b9f3; --on-accent: #101010; --prompts: #338ced; --commits: #e76624;
+      --bad: #ffb4ab; --bad-surface: #3a1a17;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text); }
+  main, .bar { max-width: 1080px; margin: 0 auto; padding: 0 1rem; }
+  main { padding-bottom: 3rem; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.25rem; padding-top: 1rem; padding-bottom: 1rem; }
+  .bar strong { font-size: 1.1rem; }
+  .bar nav { display: flex; gap: 1rem; flex: 1; }
+  .bar a { color: var(--muted); text-decoration: none; padding: .25rem 0; }
+  .bar a[aria-current] { color: var(--text); border-bottom: 2px solid var(--accent); }
+  h1 { font-size: 1.5rem; margin: 1rem 0; }
+  h2 { font-size: 1.1rem; margin: 0 0 .5rem; overflow-wrap: anywhere; }
+  .title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 1rem; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 1rem; }
+  .grid .panel { margin: 0; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 1rem; margin-bottom: 1rem; }
+  .tiles .panel { margin: 0; }
+  .tiles b { display: block; font-size: 1.75rem; font-weight: 600; line-height: 1.2; }
+  .muted, .tiles span, dt { color: var(--muted); }
+  .small { font-size: .875rem; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: .15rem .75rem; margin: .5rem 0; }
+  dd { margin: 0; }
+  ul { margin: .5rem 0; padding-left: 1.1rem; }
+  .note { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--accent); padding-left: .75rem; margin: .75rem 0; }
+  label { display: block; margin-bottom: .25rem; }
+  input, textarea, button { font: inherit; color: inherit; border-radius: 7px; border: 1px solid var(--line); background: var(--page); padding: .5rem .75rem; max-width: 100%; }
+  input:not([type=date]), textarea { width: 100%; }
+  textarea { resize: vertical; }
+  button, .button { cursor: pointer; background: var(--surface); white-space: nowrap; }
+  .primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  a.button { display: inline-block; text-decoration: none; border-radius: 7px; padding: .5rem .75rem; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  form.row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .75rem; }
+  form.row > div { flex: 1 1 180px; }
+  .entry { border-top: 1px solid var(--line); padding: .75rem 0; }
+  .entry-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; overflow-wrap: anywhere; }
+  .command { display: flex; gap: .5rem; align-items: flex-start; margin: .25rem 0 .75rem; }
+  .command code { flex: 1; min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: 7px; padding: .5rem .75rem; font-size: .8rem; overflow-wrap: anywhere; user-select: all; }
+  summary { cursor: pointer; color: var(--accent); }
+  .problem { background: var(--bad-surface); color: var(--bad); border-radius: 7px; padding: .6rem .9rem; margin: 0 0 1rem; }
+  .login { max-width: 380px; margin: 12vh auto 0; padding: 0 1rem; }
+  .login form > * { margin-bottom: .9rem; }
+  .login button { width: 100%; }
+  .chart { display: flex; align-items: flex-end; gap: 2px; height: 130px; border-bottom: 1px solid var(--line); margin-top: 1rem; }
+  .day { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; font-size: .75rem; color: var(--muted); }
+  .day:hover { background: var(--page); }
+  .day i { display: block; width: 100%; max-width: 24px; border-radius: 4px 4px 0 0; background: var(--series); flex: none; }
+  .ends { display: flex; justify-content: space-between; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: .3rem .5rem; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>{{end}}
+
+{{define "nav"}}<header class="bar">
+  <strong>devpulse</strong>
+  <nav><a href="/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a><a href="/team"{{if eq .Page "team"}} aria-current="page"{{end}}>Team</a></nav>
+  <form method="post" action="/logout"><button>Log out {{.Manager}}</button></form>
+</header>{{end}}
+
+{{define "login"}}{{template "head" "Log in"}}
+<main class="login">
+  <h1>devpulse</h1>
+  {{if .NoLogins}}<p class="problem">No login has been created yet. Run <code>devpulse setup</code> on the computer that hosts this dashboard.</p>{{end}}
+  {{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}
+  <form method="post" action="/login" class="panel">
+    <div><label for="name">Login name</label><input id="name" name="name" value="{{.Name}}" autocomplete="username" autocapitalize="none" required autofocus></div>
+    <div><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required></div>
+    <button class="primary">Log in</button>
+  </form>
+  <p class="muted small">Forgot the password? Ask another manager, or run <code>devpulse setup</code> on the computer that hosts this dashboard.</p>
+</main></body></html>{{end}}
+
+{{define "tiles"}}<section class="tiles">
+  <div class="panel"><span>Sessions</span><b>{{.TotalSessions}}</b></div>
+  <div class="panel"><span>Prompts</span><b>{{.TotalPrompts}}</b></div>
+  <div class="panel"><span>Commits</span><b>{{.Commits}}</b></div>
+  <div class="panel"><span>Pushes</span><b>{{.Pushes}}</b></div>
+  {{if .PRs}}<div class="panel"><span>PRs</span><b>{{prs .PRs}}</b></div>{{end}}
+</section>{{end}}
+
+{{define "activity"}}
+  {{range .Agents}}<dl>
+    <dt>Agent</dt><dd><strong>{{.Name}}</strong></dd>
+    {{if .Note}}<dt>Status</dt><dd>{{.Note}}</dd>{{else}}<dt>Sessions</dt><dd>{{.Sessions}}</dd>
+    <dt>Prompts</dt><dd>{{.Prompts}}</dd>
+    <dt>Tokens</dt><dd>{{tokens .Tokens}}</dd>{{end}}
+  </dl>{{else}}<p class="muted">No coding agent activity</p>{{end}}
+  {{if .Repos}}<ul class="small">{{range .Repos}}<li>{{.Name}}: {{repo .}}</li>{{end}}</ul>{{end}}
+{{end}}
+
+{{define "overview"}}{{template "head" "Overview"}}
+{{template "nav" .Nav}}
+<main>
+  <div class="title">
+    <h1>{{if .IsToday}}Today{{else}}{{.Date}}{{end}}</h1>
+    <form><label>Day <input type="date" name="date" value="{{.Date}}" onchange="this.form.submit()"></label><noscript><button>Show</button></noscript></form>
+  </div>
+  {{template "tiles" .Team}}
+  {{if not .HasDevs}}<section class="panel">
+    <h2>Your dashboard is ready</h2>
+    <p>Add a dev and send them the command you get. Their activity shows up here as soon as they run it.</p>
+    <a class="button primary" href="/team">Add your first dev</a>
+  </section>{{end}}
+  {{if .Cards}}<p class="muted">{{.Reported}} of {{len .Cards}} reported</p>
+  <section class="grid">{{range .Cards}}<article class="panel">
+    <h2>{{.Name}}</h2>
+    {{with .Report}}
+      {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
+      {{template "activity" .}}
+      <dl><dt>Commits</dt><dd>{{.Commits}}</dd><dt>Pushes</dt><dd>{{.Pushes}}</dd><dt>PRs</dt><dd>{{prs .PRs}}</dd></dl>
+      <p class="muted small">Updated {{.SentAt.Format "2 Jan, 15:04"}}</p>
+    {{else}}<p class="muted">{{if $.IsToday}}No report yet{{else}}No report for this day{{end}}</p>{{end}}
+  </article>{{end}}</section>{{end}}
+</main></body></html>{{end}}
+
+{{define "command"}}<p class="small">{{.Label}}</p>
+<div class="command"><code>{{.Command}}</code><button type="button" data-copy>Copy</button></div>{{end}}
+
+{{define "team"}}{{template "head" "Team"}}
+{{template "nav" .Nav}}
+<main>
+  <h1>Team</h1>
+  {{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}
+  <section class="panel">
+    <h2>Devs</h2>
+    <p class="muted">Add a dev, then send them their command. They paste it into a terminal and everything else is automatic.</p>
+    <form method="post" action="/team/devs" class="row">
+      <div><label for="dev">Dev's name</label><input id="dev" name="name" maxlength="{{.MaxName}}" required></div>
+      <button class="primary">Add dev</button>
+    </form>
+    <br>
+    {{range .Devs}}<div class="entry">
+      <div class="entry-head"><strong>{{.Name}}</strong>
+        <form method="post" action="/team/devs/remove" data-confirm="Remove {{.Name}}? Their computer won't be able to send reports any more. Past reports stay."><input type="hidden" name="name" value="{{.Name}}"><button>Remove</button></form>
+      </div>
+      <details{{if .Open}} open{{end}}><summary>Setup command</summary>
+        <p class="muted small">Only send this to {{.Name}}. It contains their private key.</p>
+        {{template "command" .Unix}}
+        {{template "command" .Windows}}
+      </details>
+    </div>{{else}}<p class="muted">No devs yet.</p>{{end}}
+  </section>
+  <section class="panel">
+    <h2>Managers</h2>
+    <p class="muted">Managers can see every report and change the team. Give them their login name and password yourself.</p>
+    <form method="post" action="/team/managers" class="row">
+      <div><label for="manager">Login name</label><input id="manager" name="name" maxlength="{{.MaxName}}" autocomplete="off" autocapitalize="none" required></div>
+      <div><label for="password">Password ({{.MinPassword}}+ characters)</label><input id="password" name="password" type="password" minlength="{{.MinPassword}}" autocomplete="new-password" required></div>
+      <button class="primary">Add manager</button>
+    </form>
+    <br>
+    {{range .Managers}}<div class="entry entry-head"><strong>{{.}}</strong>
+      {{if eq . $.Manager}}<span class="muted">You</span>{{else}}<form method="post" action="/team/managers/remove" data-confirm="Remove {{.}}? They won't be able to log in any more."><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form>{{end}}
+    </div>{{end}}
+  </section>
+  <section class="panel">
+    <h2>Pull request counts <span class="muted">(optional)</span></h2>
+    <p class="muted">Add a read-only GitHub token to count pull requests. {{if .HasGitHubToken}}A token is saved; saving an empty box removes it.{{else}}Without one, PRs show as n/a.{{end}}</p>
+    <form method="post" action="/team/github" class="row">
+      <div><label for="token">GitHub token</label><input id="token" name="token" type="password" autocomplete="off"{{if .HasGitHubToken}} placeholder="Saved"{{end}}></div>
+      <button>Save</button>
+    </form>
+  </section>
+</main>
+<script>
+  document.querySelectorAll("[data-confirm]").forEach(form =>
+    form.addEventListener("submit", event => { if (!confirm(form.dataset.confirm)) event.preventDefault(); }));
+
+  // navigator.clipboard only exists on https and localhost, and this page is usually opened over http on the LAN.
+  function copySelected(code) {
+    getSelection().selectAllChildren(code);
+    return document.execCommand("copy");
+  }
+  document.querySelectorAll("[data-copy]").forEach(button =>
+    button.addEventListener("click", async () => {
+      const code = button.previousElementSibling;
+      let copied;
+      try { await navigator.clipboard.writeText(code.textContent); copied = true; } catch { copied = copySelected(code); }
+      button.textContent = copied ? "Copied" : "Press Ctrl+C";
+      setTimeout(() => button.textContent = "Copy", 2000);
+    }));
+</script>
+</body></html>{{end}}
+
+{{define "dev"}}{{template "head" "My dashboard"}}
+<header class="bar"><strong>devpulse</strong><nav></nav><span class="muted">{{.Config.Name}}</span></header>
+<main>
+  <div class="title"><h1>Today</h1>
+    <form method="post" action="/sync" data-busy="Syncing…"><button class="primary">Sync now</button></form>
+  </div>
+  <p class="{{if .StatusOK}}muted{{else}}problem{{end}}" role="status">{{.Status}}{{if gt .Waiting 1}} ({{.Waiting}} days waiting to be sent){{end}}</p>
+  {{if .NotedDay}}<p class="note" role="status">Your update was saved for {{.NotedDay}}, the day that page was opened.</p>{{end}}
+  {{template "tiles" .Today}}
+  <section class="panel">
+    <h2>Update for your manager</h2>
+    <form method="post" action="/note" data-busy="Sending…">
+      <input type="hidden" name="date" value="{{.Today.Date}}">
+      <label for="note" class="muted">What you worked on today, or anything blocking you</label>
+      <textarea id="note" name="note" rows="4" maxlength="{{.MaxNoteChars}}">{{.Today.Note}}</textarea>
+      <p><button class="primary">Send update</button></p>
+    </form>
+  </section>
+  <section class="grid">
+    <div class="panel"><h2>Today's activity</h2>{{template "activity" .Today}}</div>
+    {{range $index, $chart := .Charts}}<div class="panel" style="--series: var({{if $index}}--commits{{else}}--prompts{{end}})">
+      <h2>{{.Title}}</h2>
+      <div class="chart" role="img" aria-label="{{.Title}}, last {{len .Bars}} days. The numbers are in the table below.">{{range .Bars}}<div class="day" title="{{.Label}}: {{.Value}} {{$chart.Unit}}">{{if .Value}}{{.Value}}{{end}}<i style="height: calc((100% - 1.25rem) * {{.Height}} / 100)"></i></div>{{end}}</div>
+      <div class="ends small muted"><span>{{(index .Bars 0).Label}}</span><span>Today</span></div>
+    </div>{{end}}
+  </section>
+  <br>
+  <details class="panel"><summary>Last {{len .Days}} days as a table</summary><div class="scroll"><table>
+    <thead><tr><th>Day</th><th>Sessions</th><th>Prompts</th><th>Commits</th><th>Pushes</th></tr></thead>
+    <tbody>{{range .Days}}<tr><td>{{.Date}}</td><td>{{.TotalSessions}}</td><td>{{.TotalPrompts}}</td><td>{{.Commits}}</td><td>{{.Pushes}}</td></tr>{{end}}</tbody>
+  </table></div></details>
+  <details class="panel"><summary>Settings</summary>
+    <form method="post" action="/github" class="row" data-busy="Saving…">
+      <div><label for="github">GitHub username, for pull request counts</label><input id="github" name="github" value="{{.Config.GitHub}}" maxlength="39" autocapitalize="none"></div>
+      <button>Save</button>
+    </form>
+    <p class="muted small">Reports go to {{.Config.Server}}. Only counts and your note are sent, never your prompts or code.</p>
+  </details>
+</main>
+<script>
+  const note = document.getElementById("note"), openedOn = new Date().toDateString();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && new Date().toDateString() !== openedOn && note.value === note.defaultValue) location.replace("/");
+  });
+  document.querySelectorAll("[data-busy]").forEach(form =>
+    form.addEventListener("submit", () => {
+      const button = form.querySelector("button");
+      button.disabled = true;
+      button.textContent = form.dataset.busy;
+    }));
+</script>
+</body></html>{{end}}

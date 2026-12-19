@@ -1,6 +1,6 @@
 # Install devpulse and run its setup.
 #   irm https://raw.githubusercontent.com/fooysaal/devpulse-daily-dev-reports/main/install.ps1 | iex
-# With values from your manager:
+# As a dev, with the command from your manager's Team page:
 #   & ([scriptblock]::Create((irm .../install.ps1))) -Name 'Your Name' -Token TOKEN -Server http://<manager-ip>:7777
 param([string]$Name, [string]$Token, [string]$Server)
 $ErrorActionPreference = 'Stop'
@@ -34,11 +34,9 @@ if (-not $expected -or $expected -ne $actual) {
     Remove-Item $download
     throw 'devpulse: checksum mismatch, not installing'
 }
-# Windows locks a running exe but lets it be renamed, so move the old one aside; stopping the dashboard lets setup restart it on the new binary.
-$old = "$exe.old"
-try { schtasks /end /tn devpulse-serve 2>$null | Out-Null } catch {}
-Remove-Item $old -Force -ErrorAction SilentlyContinue
-if (Test-Path $exe) { Move-Item -Force $exe $old }
+# Windows locks a running exe but lets it be renamed, so move the old one aside; setup then restarts on the new binary.
+Remove-Item "$exe.*.old" -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) { Move-Item -Force $exe "$exe.$(Get-Date -Format yyyyMMddHHmmss).old" }
 Move-Item -Force $download $exe
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

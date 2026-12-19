@@ -1,7 +1,12 @@
 package main
 
 import (
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,67 +18,560 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	maxReportBytes    = 64 << 10
-	discoveryPort     = 7777
-	discoveryQuestion = "devpulse?"
-	discoveryAnswer   = "devpulse "
+	defaultListen    = ":7777"
+	maxReportBytes   = 64 << 10
+	maxNameChars     = 40
+	minPasswordChars = 8
+	passwordHashRuns = 600_000
+	failedLoginDelay = time.Second
+	sessionCookie    = "devpulse_session"
+	sessionLifetime  = 30 * 24 * time.Hour
+	maxFailedLogins  = 10
+	failedLoginPause = time.Minute
 )
+
+//go:embed pages.html
+var pagesHTML string
 
 var (
-	unsafeFileChars = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+	unsafeFileChars = regexp.MustCompile(`[^\p{L}\p{M}\p{N}_-]`)
 	githubUsername  = regexp.MustCompile(`^[A-Za-z0-9-]{1,39}$`)
-	page            = template.Must(template.New("page").Funcs(template.FuncMap{
+	pages           = template.Must(template.New("pages").Funcs(template.FuncMap{
 		"tokens": tokenSummary,
 		"prs":    prCount,
-	}).Parse(pageHTML))
+		"repo":   repoSummary,
+	}).Parse(pagesHTML))
 )
 
-func serve(config Config, addr, dataDir string) error {
-	if len(config.Tokens) == 0 {
-		return errors.New("serve needs a \"tokens\" map of dev name to secret in the config")
+// unknownManagerHash makes an unknown login name take as long to check as a real one.
+var unknownManagerHash = fmt.Sprintf("%d$%032x$%064x", passwordHashRuns, 0, 0)
+
+type session struct {
+	manager      string
+	passwordHash string
+	expires      time.Time
+}
+
+type loginFailures struct {
+	count int
+	last  time.Time
+}
+
+type teamDashboard struct {
+	configPath string
+	dataDir    string
+
+	mu       sync.Mutex
+	sessions map[string]session
+	failures map[string]loginFailures
+}
+
+func newTeamDashboard(configPath, dataDir string) *teamDashboard {
+	return &teamDashboard{configPath: configPath, dataDir: dataDir, sessions: map[string]session{}, failures: map[string]loginFailures{}}
+}
+
+func serve(configPath, addr, dataDir string) error {
+	config, err := loadConfig(configPath)
+	if err != nil {
+		return err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /report", func(w http.ResponseWriter, r *http.Request) {
-		receiveReport(w, r, config, dataDir)
-	})
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		showDashboard(w, r, config, dataDir)
-	})
-	if host, port, err := net.SplitHostPort(addr); err == nil && (host == "" || host == "0.0.0.0") {
-		go answerDiscovery(port)
+	if config.DashboardUser != "" || config.DashboardPassword != "" {
+		if err := updateConfig(configPath, hashOldLogin); err != nil {
+			return err
+		}
 	}
-	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	dashboard := newTeamDashboard(configPath, dataDir)
 	log.Printf("devpulse %s serving on %s, reports in %s", version, addr, dataDir)
-	legacyDir, _ := filepath.Abs("reports")
-	if currentDir, _ := filepath.Abs(dataDir); currentDir != legacyDir && isDir(legacyDir) {
-		log.Printf("./reports may hold reports from an older devpulse; move them to %s or run: devpulse serve -data reports", dataDir)
-	}
+	server := &http.Server{Addr: addr, Handler: dashboard.handler(), ReadHeaderTimeout: 10 * time.Second}
 	return server.ListenAndServe()
 }
 
-func answerDiscovery(httpPort string) {
-	conn, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", discoveryPort))
+func (t *teamDashboard) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", answerHealth(t.configPath))
+	mux.HandleFunc("POST /report", t.receiveReport)
+	mux.HandleFunc("GET /login", t.showLogin)
+	mux.HandleFunc("POST /login", t.logIn)
+	mux.HandleFunc("POST /logout", t.logOut)
+	mux.HandleFunc("GET /{$}", t.managersOnly(t.showOverview))
+	mux.HandleFunc("GET /team", t.managersOnly(t.showTeam))
+	mux.HandleFunc("POST /team/devs", t.managersOnly(t.addDev))
+	mux.HandleFunc("POST /team/devs/remove", t.managersOnly(t.removeDev))
+	mux.HandleFunc("POST /team/managers", t.managersOnly(t.addManager))
+	mux.HandleFunc("POST /team/managers/remove", t.managersOnly(t.removeManager))
+	mux.HandleFunc("POST /team/github", t.managersOnly(t.saveGitHubToken))
+	return http.NewCrossOriginProtection().Handler(mux)
+}
+
+func answerHealth(configPath string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(instanceID(configPath)))
+	}
+}
+
+// instanceID tells setup that it reached its own dashboard and not another user's on the same port.
+func instanceID(configPath string) string {
+	if absolute, err := filepath.Abs(configPath); err == nil {
+		configPath = absolute
+	}
+	return fmt.Sprintf("devpulse %x", sha256.Sum256([]byte(configPath)))
+}
+
+func renderPage(w http.ResponseWriter, name string, data any) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := pages.ExecuteTemplate(w, name, data); err != nil {
+		log.Printf("render %s: %v", name, err)
+	}
+}
+
+func hashOldLogin(config *Config) error {
+	if len(config.Managers) == 0 && config.DashboardPassword != "" {
+		if err := setManagerPassword(config, firstNonEmpty(config.DashboardUser, "lead"), config.DashboardPassword); err != nil {
+			return err
+		}
+	}
+	config.DashboardUser, config.DashboardPassword = "", ""
+	return nil
+}
+
+func setManagerPassword(config *Config, name, password string) error {
+	salt := make([]byte, 16)
+	rand.Read(salt)
+	hash, err := pbkdf2.Key(sha256.New, password, salt, passwordHashRuns, sha256.Size)
 	if err != nil {
-		log.Printf("LAN discovery off: %v", err)
+		return err
+	}
+	if config.Managers == nil {
+		config.Managers = map[string]string{}
+	}
+	config.Managers[name] = fmt.Sprintf("%d$%x$%x", passwordHashRuns, salt, hash)
+	return nil
+}
+
+func passwordMatches(stored, password string) bool {
+	parts := strings.Split(stored, "$")
+	if len(parts) != 3 {
+		return false
+	}
+	runs, runsErr := strconv.Atoi(parts[0])
+	salt, saltErr := hex.DecodeString(parts[1])
+	want, hashErr := hex.DecodeString(parts[2])
+	if runsErr != nil || saltErr != nil || hashErr != nil || len(want) == 0 {
+		return false
+	}
+	got, err := pbkdf2.Key(sha256.New, password, salt, runs, len(want))
+	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
+}
+
+type loginPage struct {
+	Name     string
+	Error    string
+	NoLogins bool
+}
+
+func (t *teamDashboard) showLogin(w http.ResponseWriter, r *http.Request) {
+	config, err := loadConfig(t.configPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	buffer := make([]byte, 64)
-	for {
-		n, from, err := conn.ReadFrom(buffer)
-		if err != nil {
-			time.Sleep(time.Second)
-			continue
-		}
-		if string(buffer[:n]) == discoveryQuestion {
-			conn.WriteTo([]byte(discoveryAnswer+httpPort), from)
+	renderPage(w, "login", loginPage{NoLogins: len(config.Managers) == 0})
+}
+
+func (t *teamDashboard) logIn(w http.ResponseWriter, r *http.Request) {
+	config, err := loadConfig(t.configPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	address := hostName(r.RemoteAddr)
+	if !t.mayTryLogin(address) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		renderPage(w, "login", loginPage{Name: name, Error: "Too many wrong passwords. Wait a minute, then try again."})
+		return
+	}
+	passwordHash := firstNonEmpty(config.Managers[name], unknownManagerHash)
+	if !passwordMatches(passwordHash, r.FormValue("password")) {
+		time.Sleep(failedLoginDelay)
+		w.WriteHeader(http.StatusUnauthorized)
+		renderPage(w, "login", loginPage{Name: name, Error: "That login name and password don't match. Check both and try again."})
+		return
+	}
+
+	id := randomSecret(32)
+	expires := time.Now().Add(sessionLifetime)
+	t.mu.Lock()
+	for oldID, old := range t.sessions {
+		if time.Now().After(old.expires) {
+			delete(t.sessions, oldID)
 		}
 	}
+	t.sessions[id] = session{manager: name, passwordHash: passwordHash, expires: expires}
+	delete(t.failures, address)
+	t.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/", Expires: expires, HttpOnly: true, Secure: scheme(r) == "https", SameSite: http.SameSiteLaxMode})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// mayTryLogin counts each try as failed until it succeeds, so parallel guesses are limited too.
+func (t *teamDashboard) mayTryLogin(address string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for other, failed := range t.failures {
+		if time.Since(failed.last) >= failedLoginPause {
+			delete(t.failures, other)
+		}
+	}
+	failed := t.failures[address]
+	if failed.count >= maxFailedLogins {
+		return false
+	}
+	t.failures[address] = loginFailures{count: failed.count + 1, last: time.Now()}
+	return true
+}
+
+func (t *teamDashboard) logOut(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookie); err == nil {
+		t.mu.Lock()
+		delete(t.sessions, cookie.Value)
+		t.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+type managerHandler func(w http.ResponseWriter, r *http.Request, config Config, manager string)
+
+func (t *teamDashboard) managersOnly(next managerHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		config, err := loadConfig(t.configPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		manager := t.loggedInManager(r, config)
+		if manager == "" {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		next(w, r, config, manager)
+	}
+}
+
+func (t *teamDashboard) loggedInManager(r *http.Request, config Config) string {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	current, found := t.sessions[cookie.Value]
+	if !found || time.Now().After(current.expires) || config.Managers[current.manager] != current.passwordHash {
+		return ""
+	}
+	return current.manager
+}
+
+type devCard struct {
+	Name   string
+	Report *Report
+}
+
+type navBar struct {
+	Page    string
+	Manager string
+}
+
+type overviewPage struct {
+	Nav      navBar
+	Date     string
+	IsToday  bool
+	HasDevs  bool
+	Cards    []devCard
+	Reported int
+	Team     Report
+}
+
+func (t *teamDashboard) showOverview(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	today := time.Now().Format(time.DateOnly)
+	date := firstNonEmpty(r.URL.Query().Get("date"), today)
+	if _, err := time.Parse(time.DateOnly, date); err != nil {
+		http.Error(w, "invalid date", http.StatusBadRequest)
+		return
+	}
+	reports := loadReports(t.dataDir, date)
+	renderPage(w, "overview", overviewPage{
+		Nav:      navBar{Page: "overview", Manager: manager},
+		Date:     date,
+		IsToday:  date == today,
+		HasDevs:  len(config.Tokens) > 0,
+		Cards:    devCards(config.Tokens, reports),
+		Reported: len(reports),
+		Team:     teamTotals(reports),
+	})
+}
+
+func devCards(devs map[string]string, reports []Report) []devCard {
+	byName := map[string]*Report{}
+	names := sortedKeys(devs)
+	for i, report := range reports {
+		byName[report.Name] = &reports[i]
+		if _, current := devs[report.Name]; !current {
+			names = append(names, report.Name)
+		}
+	}
+	cards := make([]devCard, len(names))
+	for i, name := range names {
+		cards[i] = devCard{Name: name, Report: byName[name]}
+	}
+	return cards
+}
+
+func loadReports(dataDir, date string) []Report {
+	byName := map[string][]Report{}
+	for _, report := range storedReports(dataDir, date) {
+		byName[report.Name] = append(byName[report.Name], report)
+	}
+	var reports []Report
+	for _, computers := range byName {
+		reports = append(reports, mergeComputers(computers))
+	}
+	slices.SortFunc(reports, func(a, b Report) int { return strings.Compare(a.Name, b.Name) })
+	return reports
+}
+
+func storedReports(dataDir, date string) map[string]Report {
+	paths, _ := filepath.Glob(filepath.Join(dataDir, date, "*.json"))
+	reports := map[string]Report{}
+	for _, path := range paths {
+		if report, err := readReport(path); err == nil {
+			reports[path] = report
+		}
+	}
+	return reports
+}
+
+// mergeComputers combines one dev's reports from several computers.
+func mergeComputers(reports []Report) Report {
+	if len(reports) == 1 {
+		return reports[0]
+	}
+	slices.SortFunc(reports, func(a, b Report) int { return strings.Compare(a.Machine, b.Machine) })
+	merged := reports[0]
+	merged.Agents = teamTotals(reports).Agents
+	merged.Repos, merged.Commits, merged.Pushes = nil, 0, 0
+	var notes []string
+	for _, report := range reports {
+		if report.SentAt.After(merged.SentAt) {
+			merged.SentAt = report.SentAt
+		}
+		if report.PRs != nil && (merged.PRs == nil || *report.PRs > *merged.PRs) {
+			merged.PRs = report.PRs
+		}
+		if report.Note != "" && !slices.Contains(notes, report.Note) {
+			notes = append(notes, report.Note)
+		}
+		for _, repo := range report.Repos {
+			index := slices.IndexFunc(merged.Repos, func(other RepoStats) bool { return other.Name == repo.Name })
+			if index < 0 {
+				merged.Repos = append(merged.Repos, repo)
+				continue
+			}
+			// ponytail: a pulled commit shows up on both computers, so take the larger count; send commit hashes if unpushed work on both must add up
+			merged.Repos[index].Commits = max(merged.Repos[index].Commits, repo.Commits)
+			merged.Repos[index].Pushes += repo.Pushes
+		}
+	}
+	merged.Note = strings.Join(notes, "\n")
+	for _, repo := range merged.Repos {
+		merged.Commits += repo.Commits
+		merged.Pushes += repo.Pushes
+	}
+	return merged
+}
+
+type setupCommand struct {
+	Label   string
+	Command string
+}
+
+type devAccess struct {
+	Name    string
+	Unix    setupCommand
+	Windows setupCommand
+	Open    bool
+}
+
+type teamPage struct {
+	Nav            navBar
+	Manager        string
+	Managers       []string
+	Devs           []devAccess
+	HasGitHubToken bool
+	MinPassword    int
+	MaxName        int
+	Error          string
+}
+
+func (t *teamDashboard) showTeam(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	renderTeam(w, r, config, manager, "")
+}
+
+func renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, problem string) {
+	data := teamPage{
+		Nav:            navBar{Page: "team", Manager: manager},
+		Manager:        manager,
+		Managers:       sortedKeys(config.Managers),
+		HasGitHubToken: config.GitHubToken != "",
+		MinPassword:    minPasswordChars,
+		MaxName:        maxNameChars,
+		Error:          problem,
+	}
+	server := serverAddress(r)
+	for _, name := range sortedKeys(config.Tokens) {
+		unix, windows := devCommands(name, config.Tokens[name], server)
+		data.Devs = append(data.Devs, devAccess{
+			Name:    name,
+			Unix:    setupCommand{Label: "Linux or macOS (Terminal)", Command: unix},
+			Windows: setupCommand{Label: "Windows (PowerShell)", Command: windows},
+			Open:    name == r.URL.Query().Get("added"),
+		})
+	}
+	if problem != "" {
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	renderPage(w, "team", data)
+}
+
+func (t *teamDashboard) changeTeam(w http.ResponseWriter, r *http.Request, manager, next string, change func(*Config) error) {
+	if err := updateConfig(t.configPath, change); err != nil {
+		config, _ := loadConfig(t.configPath)
+		renderTeam(w, r, config, manager, err.Error())
+		return
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+func (t *teamDashboard) addDev(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	name := strings.TrimSpace(r.FormValue("name"))
+	t.changeTeam(w, r, manager, "/team?added="+url.QueryEscape(name), func(config *Config) error {
+		if err := checkNewName(name, config.Tokens); err != nil {
+			return err
+		}
+		if config.Tokens == nil {
+			config.Tokens = map[string]string{}
+		}
+		config.Tokens[name] = randomSecret(24)
+		return nil
+	})
+}
+
+func (t *teamDashboard) removeDev(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+		delete(config.Tokens, r.FormValue("name"))
+		return nil
+	})
+}
+
+func (t *teamDashboard) addManager(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	name, password := strings.TrimSpace(r.FormValue("name")), r.FormValue("password")
+	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+		if err := checkNewName(name, config.Managers); err != nil {
+			return err
+		}
+		if err := checkPassword(password); err != nil {
+			return err
+		}
+		return setManagerPassword(config, name, password)
+	})
+}
+
+func (t *teamDashboard) removeManager(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+		if r.FormValue("name") == manager {
+			return errors.New("You can't remove yourself. Ask another manager to do it.")
+		}
+		delete(config.Managers, r.FormValue("name"))
+		return nil
+	})
+}
+
+func (t *teamDashboard) saveGitHubToken(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+		config.GitHubToken = strings.TrimSpace(r.FormValue("token"))
+		return nil
+	})
+}
+
+// checkNewName compares report file names, since names that differ only in case or punctuation would overwrite each other's reports.
+func checkNewName(name string, existing map[string]string) error {
+	if name == "" {
+		return errors.New("Enter a name.")
+	}
+	if utf8.RuneCountInString(name) > maxNameChars || strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("Use a name of up to %d characters.", maxNameChars)
+	}
+	for other := range existing {
+		if strings.EqualFold(reportFileName(other), reportFileName(name)) {
+			return fmt.Errorf("%s is already added. Use a different name.", other)
+		}
+	}
+	return nil
+}
+
+func checkPassword(password string) error {
+	if utf8.RuneCountInString(password) < minPasswordChars {
+		return fmt.Errorf("The password needs at least %d characters.", minPasswordChars)
+	}
+	return nil
+}
+
+func scheme(r *http.Request) string {
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		return "https"
+	}
+	return "http"
+}
+
+// serverAddress is the address devs should use: what the manager typed, or the LAN address when they're on localhost.
+func serverAddress(r *http.Request) string {
+	host := r.Host
+	if isLoopbackHost(hostName(host)) {
+		_, port, _ := net.SplitHostPort(host)
+		host = net.JoinHostPort(lanIP(), firstNonEmpty(port, "80"))
+	}
+	if scheme(r) == "http" && !strings.Contains(strings.TrimPrefix(host, "["+hostName(host)+"]"), ":") {
+		host += ":80"
+	}
+	return scheme(r) + "://" + host
+}
+
+func devCommands(name, token, server string) (unix, windows string) {
+	unix = fmt.Sprintf("curl -fsSL %s | sh -s -- -name %s -token %s -server %s", installScriptURL, shellQuote(name), token, shellQuote(server))
+	windows = fmt.Sprintf("& ([scriptblock]::Create((irm %s))) -Name %s -Token %s -Server %s", installPowerShellURL, powershellQuote(name), token, powershellQuote(server))
+	return unix, windows
+}
+
+func timeAgo(elapsed time.Duration) string {
+	switch {
+	case elapsed < time.Minute:
+		return "just now"
+	case elapsed < time.Hour:
+		return fmt.Sprintf("%d min ago", int(elapsed.Minutes()))
+	}
+	return fmt.Sprintf("%d h ago", int(elapsed.Hours()))
 }
 
 func devForToken(tokens map[string]string, authorization string) string {
@@ -89,7 +587,13 @@ func devForToken(tokens map[string]string, authorization string) string {
 	return ""
 }
 
-func receiveReport(w http.ResponseWriter, r *http.Request, config Config, dataDir string) {
+func (t *teamDashboard) receiveReport(w http.ResponseWriter, r *http.Request) {
+	config, err := loadConfig(t.configPath)
+	if err != nil {
+		log.Printf("receive report: %v", err)
+		http.Error(w, "could not read the dashboard config", http.StatusInternalServerError)
+		return
+	}
 	name := devForToken(config.Tokens, r.Header.Get("Authorization"))
 	if name == "" {
 		http.Error(w, "unknown token", http.StatusUnauthorized)
@@ -97,7 +601,7 @@ func receiveReport(w http.ResponseWriter, r *http.Request, config Config, dataDi
 	}
 
 	var report Report
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxReportBytes)).Decode(&report)
+	err = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxReportBytes)).Decode(&report)
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		http.Error(w, "report too large", http.StatusRequestEntityTooLarge)
@@ -114,31 +618,45 @@ func receiveReport(w http.ResponseWriter, r *http.Request, config Config, dataDi
 
 	report.Name = name
 	report.PRs = countPRs(config.GitHubToken, report.GitHub, report.Since)
+	path := filepath.Join(t.dataDir, report.Date, reportFileName(name))
+	if report.Machine != "" {
+		path = strings.TrimSuffix(path, ".json") + "@" + reportFileName(report.Machine[:min(len(report.Machine), maxNameChars)])
+	}
+	stored := storedReports(t.dataDir, report.Date)
+	if report.PRs == nil && stored[path].GitHub == report.GitHub {
+		report.PRs = stored[path].PRs
+	}
 
-	if err := saveReport(dataDir, report); err != nil {
+	if err := writeJSON(path, report); err != nil {
 		log.Printf("save report from %s: %v", name, err)
 		http.Error(w, "could not save report", http.StatusInternalServerError)
 		return
 	}
+	removeOlderFormats(stored, path, name)
 	log.Printf("report from %s for %s", name, report.Date)
 	w.Write([]byte("ok\n"))
 }
 
-func saveReport(dataDir string, report Report) error {
-	dir := filepath.Join(dataDir, report.Date)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+// removeOlderFormats drops reports this one replaces: devpulse used to save them without a computer, and with "_" for non-English letters.
+func removeOlderFormats(stored map[string]Report, savedPath, name string) {
+	for path, report := range stored {
+		if path != savedPath && report.Name == name && report.Machine == "" {
+			os.Remove(path)
+		}
 	}
-	data, err := json.MarshalIndent(report, "", "  ")
+}
+
+func readReport(path string) (Report, error) {
+	var report Report
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return report, err
 	}
-	path := filepath.Join(dir, unsafeFileChars.ReplaceAllString(report.Name, "_")+".json")
-	temp := path + ".tmp"
-	if err := os.WriteFile(temp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(temp, path)
+	return report, json.Unmarshal(data, &report)
+}
+
+func reportFileName(name string) string {
+	return unsafeFileChars.ReplaceAllString(name, "_") + ".json"
 }
 
 func countPRs(token, user string, since time.Time) *int {
@@ -146,7 +664,7 @@ func countPRs(token, user string, since time.Time) *int {
 		return nil
 	}
 	query := url.Values{
-		"q":        {fmt.Sprintf("type:pr author:%s created:>=%s", user, since.Format(time.RFC3339))},
+		"q":        {fmt.Sprintf("type:pr author:%s created:%s..%s", user, since.Format(time.RFC3339), since.Add(24*time.Hour-time.Second).Format(time.RFC3339))},
 		"per_page": {"1"},
 	}
 	request, err := http.NewRequest(http.MethodGet, "https://api.github.com/search/issues?"+query.Encode(), nil)
@@ -173,55 +691,6 @@ func countPRs(token, user string, since time.Time) *int {
 		return nil
 	}
 	return &result.TotalCount
-}
-
-func showDashboard(w http.ResponseWriter, r *http.Request, config Config, dataDir string) {
-	if config.DashboardPassword != "" {
-		user, password, _ := r.BasicAuth()
-		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(config.DashboardUser)) == 1
-		passwordOK := subtle.ConstantTimeCompare([]byte(password), []byte(config.DashboardPassword)) == 1
-		if !userOK || !passwordOK {
-			w.Header().Set("WWW-Authenticate", `Basic realm="devpulse"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
-
-	date := r.URL.Query().Get("date")
-	if date == "" {
-		date = time.Now().Format(time.DateOnly)
-	}
-	if _, err := time.Parse(time.DateOnly, date); err != nil {
-		http.Error(w, "invalid date", http.StatusBadRequest)
-		return
-	}
-
-	reports := loadReports(dataDir, date)
-	data := struct {
-		Date    string
-		Reports []Report
-		Team    Report
-	}{date, reports, teamTotals(reports)}
-	if err := page.Execute(w, data); err != nil {
-		log.Printf("render dashboard: %v", err)
-	}
-}
-
-func loadReports(dataDir, date string) []Report {
-	paths, _ := filepath.Glob(filepath.Join(dataDir, date, "*.json"))
-	reports := []Report{}
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var report Report
-		if json.Unmarshal(data, &report) == nil {
-			reports = append(reports, report)
-		}
-	}
-	sort.Slice(reports, func(i, j int) bool { return reports[i].Name < reports[j].Name })
-	return reports
 }
 
 func teamTotals(reports []Report) Report {
@@ -253,60 +722,18 @@ func teamTotals(reports []Report) Report {
 	return team
 }
 
-const pageHTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>devpulse · {{.Date}}</title>
-<style>
-  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-  body { max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
-  header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 1rem; }
-  article { border: 1px solid #8884; border-radius: 10px; padding: 1rem 1.25rem; }
-  article.team { margin-top: 1.5rem; border-width: 2px; }
-  h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
-  dl { display: grid; grid-template-columns: auto 1fr; gap: .2rem .75rem; margin: .5rem 0; }
-  dt { opacity: .7; }
-  dd { margin: 0; font-variant-numeric: tabular-nums; }
-  ul { margin: .25rem 0 0; padding-left: 1.1rem; font-size: .9rem; }
-  small { opacity: .6; }
-</style>
-</head>
-<body>
-<header>
-  <h1>devpulse</h1>
-  <form><label>Day <input type="date" name="date" value="{{.Date}}" onchange="this.form.submit()"></label> <noscript><button>Show</button></noscript></form>
-</header>
-{{if .Reports}}
-<section class="grid">{{range .Reports}}{{template "card" .}}{{end}}</section>
-{{with .Team}}<article class="team">{{template "body" .}}</article>{{end}}
-{{else}}
-<p>No reports for {{.Date}} yet.</p>
-{{end}}
-</body>
-</html>
-{{define "card"}}<article>{{template "body" .}}</article>{{end}}
-{{define "body"}}
-  <h2>{{.Name}}</h2>
-  {{range .Agents}}
-  <dl>
-    <dt>Agent</dt><dd><strong>{{.Name}}</strong></dd>
-    {{if .Note}}<dt>Status</dt><dd>{{.Note}}</dd>{{else}}
-    <dt>Sessions</dt><dd>{{.Sessions}}</dd>
-    <dt>Prompts</dt><dd>{{.Prompts}}</dd>
-    <dt>Tokens</dt><dd>{{tokens .Tokens}}</dd>{{end}}
-  </dl>
-  {{else}}
-  <dl><dt>Agents</dt><dd>no activity</dd></dl>
-  {{end}}
-  <dl>
-    <dt>Commits</dt><dd>{{.Commits}}</dd>
-    <dt>Pushes</dt><dd>{{.Pushes}}</dd>
-    <dt>PRs</dt><dd>{{prs .PRs}}</dd>
-  </dl>
-  {{if .Repos}}<ul>{{range .Repos}}<li>{{.Name}}: {{.Commits}} commits, {{.Pushes}} pushes</li>{{end}}</ul>{{end}}
-  {{if not .SentAt.IsZero}}<small>sent {{.SentAt.Format "15:04"}}</small>{{end}}
-{{end}}
-`
+func (r Report) TotalPrompts() int {
+	total := 0
+	for _, agent := range r.Agents {
+		total += agent.Prompts
+	}
+	return total
+}
+
+func (r Report) TotalSessions() int {
+	total := 0
+	for _, agent := range r.Agents {
+		total += agent.Sessions
+	}
+	return total
+}
