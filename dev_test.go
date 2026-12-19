@@ -180,3 +180,101 @@ func TestNoteStaysOnTheDayThePageWasOpened(t *testing.T) {
 		t.Errorf("a bad date answered %d", response.StatusCode)
 	}
 }
+
+func TestDevSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := filepath.Join(home, "work", "app")
+	git(t, home, "init", "-q", repo)
+	t.Setenv("PATH", "")
+	configPath := filepath.Join(t.TempDir(), "devpulse.json")
+	if err := saveConfig(configPath, Config{Name: "Dev", Token: "secret", Server: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer((&devDashboard{configPath: configPath, dataDir: t.TempDir()}).handler())
+	defer server.Close()
+	save := func(roots, github string) string {
+		response, err := http.PostForm(server.URL+"/settings", url.Values{"roots": {roots}, "github": {github}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, body := readResponse(t, response)
+		return body
+	}
+
+	expectText(t, save("~/missing", "dev-1"), "no folder called ~/missing")
+	expectText(t, save("work", "dev-1"), "Use the full path of work")
+	expectText(t, save("~/work", "not a name"), "valid GitHub username")
+	if config, _ := loadConfig(configPath); config.GitHub != "" || config.Roots != nil {
+		t.Errorf("rejected settings were saved: %+v", config)
+	}
+	body := save("\r\n ~/work \r\n", "dev-1")
+	expectText(t, body, "Saved.")
+	expectText(t, body, repo)
+	expectText(t, save(strings.Repeat("~/work\n", maxRequestBytes/7+1), "dev-2"), "that is too large")
+	if config, _ := loadConfig(configPath); config.GitHub != "dev-1" || len(config.Roots) != 1 || config.Token != "secret" {
+		t.Errorf("config = %+v", config)
+	}
+	expectText(t, save("~/work", "jane_acme"), "Saved.")
+
+	response, err := http.Get(server.URL + "/help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body = readResponse(t, response)
+	expectText(t, body, "devpulse show")
+}
+
+func TestFinishedDayKeepsNumbersWhenLogsAreGone(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", "")
+	dataDir := t.TempDir()
+	now := time.Now()
+	lastDay := dayOf(now.AddDate(0, 0, -40))
+	stored := Report{
+		Date: lastDay.start.Format(time.DateOnly), SentAt: lastDay.start.Add(18 * time.Hour), Commits: 14, Pushes: 3,
+		Agents: []AgentStats{{Name: "Claude Code", Sessions: 9, Prompts: 120}},
+		Repos:  []RepoStats{{Name: "app", Commits: 14, Pushes: 3}},
+	}
+	path := myReportPath(dataDir, stored.Date)
+	if err := writeJSON(path, stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishPreviousDay(Config{}, dataDir, now); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := readReport(path)
+	if err != nil || finished.TotalPrompts() != 120 || finished.Commits != 14 || finished.Pushes != 3 || !finished.SentAt.Equal(now) {
+		t.Errorf("finished day = %+v, %v", finished, err)
+	}
+}
+
+func TestRecountAddsLateWork(t *testing.T) {
+	stored := Report{Agents: []AgentStats{{Name: "Codex", Prompts: 5}}, Repos: []RepoStats{{Name: "app", Commits: 2, Pushes: 1}}}
+	recounted := Report{Agents: []AgentStats{{Name: "Codex", Prompts: 8}}, Repos: []RepoStats{{Name: "app", Commits: 3}, {Name: "new", Commits: 1}}}
+	got := keepLargerCounts(stored, recounted)
+	if got.TotalPrompts() != 8 || got.Commits != 4 || got.Pushes != 1 {
+		t.Errorf("got %+v, want 8 prompts, 4 commits, 1 push", got)
+	}
+}
+
+func TestRecountComparesEachNumber(t *testing.T) {
+	stored := Report{
+		Agents: []AgentStats{{Name: "Claude Code", Prompts: 10, Tokens: Tokens{Output: 100}}, {Name: "OpenCode", Prompts: 4}},
+		Repos:  []RepoStats{{Name: "api", Commits: 2}, {Name: "api", Commits: 5}},
+	}
+	recounted := Report{
+		Agents: []AgentStats{{Name: "Claude Code", Prompts: 9, Tokens: Tokens{Output: 900}}, {Name: "OpenCode", Note: "stats unavailable"}},
+		Repos:  []RepoStats{{Name: "api", Commits: 2}, {Name: "api", Commits: 5}},
+	}
+	got := keepLargerCounts(stored, recounted)
+	if claude := got.Agents[0]; claude.Prompts != 10 || claude.Tokens.Output != 900 {
+		t.Errorf("Claude Code = %+v, want 10 prompts and 900 output tokens", claude)
+	}
+	if openCode := got.Agents[1]; openCode.Prompts != 4 || openCode.Note != "" {
+		t.Errorf("OpenCode = %+v, want 4 prompts without a note", openCode)
+	}
+	if got.Commits != 7 {
+		t.Errorf("commits = %d, want 7 from two repos with the same folder name", got.Commits)
+	}
+}

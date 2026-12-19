@@ -58,7 +58,7 @@
   .entry-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; overflow-wrap: anywhere; }
   .command { display: flex; gap: .5rem; align-items: flex-start; margin: .25rem 0 .75rem; }
   .command code { flex: 1; min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: 7px; padding: .5rem .75rem; font-size: .8rem; overflow-wrap: anywhere; user-select: all; }
-  summary { cursor: pointer; color: var(--accent); }
+  summary, .howto a { cursor: pointer; color: var(--accent); }
   .problem { background: var(--bad-surface); color: var(--bad); border-radius: 7px; padding: .6rem .9rem; margin: 0 0 1rem; }
   .login { max-width: 380px; margin: 12vh auto 0; padding: 0 1rem; }
   .login form > * { margin-bottom: .9rem; }
@@ -72,15 +72,29 @@
   th, td { text-align: right; padding: .3rem .5rem; border-bottom: 1px solid var(--line); }
   th:first-child, td:first-child { text-align: left; }
   .scroll { overflow-x: auto; }
+  .commands td { text-align: left; vertical-align: top; }
+  .commands td:first-child { white-space: nowrap; }
+  .howto details { border-top: 1px solid var(--line); padding: .6rem 0; }
+  .howto details p { margin: .5rem 0; }
 </style>
 </head>
 <body>{{end}}
 
 {{define "nav"}}<header class="bar">
-  <strong>devpulse</strong>
-  <nav><a href="/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a><a href="/team"{{if eq .Page "team"}} aria-current="page"{{end}}>Team</a></nav>
-  <form method="post" action="/logout"><button>Log out {{.Manager}}</button></form>
+  <strong>{{.Title}}</strong>
+  <nav>{{template "link" (link "/" "Overview" (eq .Page "overview"))}}{{template "link" (link "/team" "Team" (eq .Page "team"))}}{{template "link" (link "/settings" "Settings" (eq .Page "settings"))}}{{template "link" (link "/help" "Help" (eq .Page "help"))}}</nav>
+  <form method="post" action="/logout"><button>Log out {{.Username}}</button></form>
 </header>{{end}}
+
+{{define "dev-nav"}}<header class="bar">
+  <strong>{{.Title}}</strong>
+  <nav>{{template "link" (link "/" "Today" (eq .Page "today"))}}{{template "link" (link "/settings" "Settings" (eq .Page "settings"))}}{{template "link" (link "/help" "Help" (eq .Page "help"))}}</nav>
+  <span class="muted">{{.Username}}</span>
+</header>{{end}}
+
+{{define "link"}}<a href="{{.Address}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
+
+{{define "messages"}}{{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}{{if .Saved}}<p class="note" role="status">Saved.</p>{{end}}{{end}}
 
 {{define "login"}}{{template "head" "Log in"}}
 <main class="login">
@@ -163,6 +177,10 @@
         {{template "command" .Unix}}
         {{template "command" .Windows}}
       </details>
+      <details><summary>Uninstall token</summary>
+        <p class="muted small">Give this to {{.Name}} when they may remove devpulse. They run <code>devpulse uninstall</code> and enter it.</p>
+        {{template "command" .Uninstall}}
+      </details>
     </div>{{else}}<p class="muted">No devs yet.</p>{{end}}
   </section>
   <section class="panel">
@@ -178,37 +196,13 @@
       {{if eq . $.Manager}}<span class="muted">You</span>{{else}}<form method="post" action="/team/managers/remove" data-confirm="Remove {{.}}? They won't be able to log in any more."><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form>{{end}}
     </div>{{end}}
   </section>
-  <section class="panel">
-    <h2>Pull request counts <span class="muted">(optional)</span></h2>
-    <p class="muted">Add a read-only GitHub token to count pull requests. {{if .HasGitHubToken}}A token is saved; saving an empty box removes it.{{else}}Without one, PRs show as n/a.{{end}}</p>
-    <form method="post" action="/team/github" class="row">
-      <div><label for="token">GitHub token</label><input id="token" name="token" type="password" autocomplete="off"{{if .HasGitHubToken}} placeholder="Saved"{{end}}></div>
-      <button>Save</button>
-    </form>
-  </section>
 </main>
-<script>
-  document.querySelectorAll("[data-confirm]").forEach(form =>
-    form.addEventListener("submit", event => { if (!confirm(form.dataset.confirm)) event.preventDefault(); }));
-
-  // navigator.clipboard only exists on https and localhost, and this page is usually opened over http on the LAN.
-  function copySelected(code) {
-    getSelection().selectAllChildren(code);
-    return document.execCommand("copy");
-  }
-  document.querySelectorAll("[data-copy]").forEach(button =>
-    button.addEventListener("click", async () => {
-      const code = button.previousElementSibling;
-      let copied;
-      try { await navigator.clipboard.writeText(code.textContent); copied = true; } catch { copied = copySelected(code); }
-      button.textContent = copied ? "Copied" : "Press Ctrl+C";
-      setTimeout(() => button.textContent = "Copy", 2000);
-    }));
-</script>
+{{template "confirm-script"}}
+{{template "copy-script"}}
 </body></html>{{end}}
 
 {{define "dev"}}{{template "head" "My dashboard"}}
-<header class="bar"><strong>devpulse</strong><nav></nav><span class="muted">{{.Config.Name}}</span></header>
+{{template "dev-nav" .Nav}}
 <main>
   <div class="title"><h1>Today</h1>
     <form method="post" action="/sync" data-busy="Syncing…"><button class="primary">Sync now</button></form>
@@ -238,13 +232,6 @@
     <thead><tr><th>Day</th><th>Sessions</th><th>Prompts</th><th>Commits</th><th>Pushes</th></tr></thead>
     <tbody>{{range .Days}}<tr><td>{{.Date}}</td><td>{{.TotalSessions}}</td><td>{{.TotalPrompts}}</td><td>{{.Commits}}</td><td>{{.Pushes}}</td></tr>{{end}}</tbody>
   </table></div></details>
-  <details class="panel"><summary>Settings</summary>
-    <form method="post" action="/github" class="row" data-busy="Saving…">
-      <div><label for="github">GitHub username, for pull request counts</label><input id="github" name="github" value="{{.Config.GitHub}}" maxlength="39" autocapitalize="none"></div>
-      <button>Save</button>
-    </form>
-    <p class="muted small">Reports go to {{.Config.Server}}. Only counts and your note are sent, never your prompts or code.</p>
-  </details>
 </main>
 <script>
   const note = document.getElementById("note"), openedOn = new Date().toDateString();
@@ -258,4 +245,160 @@
       button.textContent = form.dataset.busy;
     }));
 </script>
+</body></html>{{end}}
+
+{{define "confirm-script"}}<script>
+  document.querySelectorAll("[data-confirm]").forEach(form =>
+    form.addEventListener("submit", event => { if (!confirm(form.dataset.confirm)) event.preventDefault(); }));
+</script>{{end}}
+
+{{define "copy-script"}}<script>
+  // navigator.clipboard only exists on https and localhost, and this page is usually opened over http on the LAN.
+  function copySelected(code) {
+    getSelection().selectAllChildren(code);
+    return document.execCommand("copy");
+  }
+  document.querySelectorAll("[data-copy]").forEach(button =>
+    button.addEventListener("click", async () => {
+      const code = button.previousElementSibling;
+      let copied;
+      try { await navigator.clipboard.writeText(code.textContent); copied = true; } catch { copied = copySelected(code); }
+      button.textContent = copied ? "Copied" : "Press Ctrl+C";
+      setTimeout(() => button.textContent = "Copy", 2000);
+    }));
+</script>{{end}}
+
+{{define "settings"}}{{template "head" "Settings"}}
+{{template "nav" .Nav}}
+<main>
+  <h1>Settings</h1>
+  {{template "messages" .}}
+  <section class="panel">
+    <h2>Team name</h2>
+    <p class="muted">Shown at the top of this dashboard.</p>
+    <form method="post" action="/settings/team" class="row">
+      <div><label for="team">Team name</label><input id="team" name="name" value="{{.TeamName}}" maxlength="{{.MaxName}}" placeholder="devpulse"></div>
+      <button class="primary">Save</button>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>Your password</h2>
+    <p class="muted">Changing it logs you out everywhere else.</p>
+    <form method="post" action="/settings/password" class="row">
+      <div><label for="current">Current password</label><input id="current" name="current" type="password" autocomplete="current-password" required></div>
+      <div><label for="password">New password ({{.MinPassword}}+ characters)</label><input id="password" name="password" type="password" minlength="{{.MinPassword}}" autocomplete="new-password" required></div>
+      <button class="primary">Change password</button>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>Pull request counts <span class="muted">(optional)</span></h2>
+    <p class="muted">Add a read-only GitHub token to count pull requests. {{if .HasGitHubToken}}A token is saved; saving an empty box removes it.{{else}}Without one, PRs show as n/a.{{end}}</p>
+    <form method="post" action="/settings/github" class="row">
+      <div><label for="token">GitHub token</label><input id="token" name="token" type="password" autocomplete="off"{{if .HasGitHubToken}} placeholder="Saved"{{end}}></div>
+      <button class="primary">Save</button>
+    </form>
+  </section>
+  {{with .Storage}}<section class="panel" id="storage">
+    <h2>Reclaim space</h2>
+    {{if .Reclaimed}}<p class="note" role="status">The reports were deleted.</p>{{end}}
+    <p class="muted">{{if .All.Paths}}{{.All.Count}} on this dashboard's computer use about {{.All.Size}}. Choose a date range to see how much of it you can free.{{else}}No reports are stored yet.{{end}}</p>
+    {{if .All.Paths}}<form action="/settings#storage" class="row">
+      <div><label for="from">First day</label><input id="from" type="date" name="from" value="{{.From}}" required></div>
+      <div><label for="to">Last day</label><input id="to" type="date" name="to" value="{{.To}}" required></div>
+      <button>Show reclaimable space</button>
+    </form>{{end}}
+    {{with .Selected}}{{if .Paths}}<form method="post" action="/settings/reclaim" data-confirm="Delete {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}? This can't be undone.">
+      <input type="hidden" name="from" value="{{$.Storage.From}}"><input type="hidden" name="to" value="{{$.Storage.To}}">
+      <p><strong>About {{.Size}} can be freed:</strong> {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}. Those days will be empty on the overview. Today's numbers come back with the next sync.</p>
+      <p><button class="primary">Delete these reports</button></p>
+    </form>{{else}}<p>There are no reports from {{$.Storage.From}} to {{$.Storage.To}}.</p>{{end}}{{end}}
+  </section>{{end}}
+</main>
+{{template "confirm-script"}}
+</body></html>{{end}}
+
+{{define "dev-settings"}}{{template "head" "Settings"}}
+{{template "dev-nav" .Nav}}
+<main>
+  <h1>Settings</h1>
+  {{template "messages" .}}
+  <form method="post" action="/settings" class="panel">
+    <h2>Git folders</h2>
+    <label for="roots" class="muted">Folders that hold your git repos, one per line. Leave empty to find them automatically.</label>
+    <textarea id="roots" name="roots" rows="3" placeholder="~/projects" spellcheck="false">{{.Roots}}</textarea>
+    <details><summary>{{len .Repos}} repos found</summary><ul class="small">{{range .Repos}}<li>{{.}}</li>{{end}}</ul></details>
+    <br>
+    <h2>GitHub username <span class="muted">(optional)</span></h2>
+    <label for="github" class="muted">Used to count your pull requests.</label>
+    <input id="github" name="github" value="{{.GitHub}}" maxlength="39" autocapitalize="none" spellcheck="false">
+    <p><button class="primary">Save</button></p>
+  </form>
+  <p class="muted small">Reports go to {{.Server}}. Only counts and your note are sent, never your prompts or code.</p>
+</main></body></html>{{end}}
+
+{{define "update-howto"}}<details><summary>Update devpulse</summary>
+  <p>Run this on your computer and press Enter at any question. Your settings and reports stay.</p>
+  {{template "command" .UpdateUnix}}
+  {{template "command" .UpdateWindows}}
+</details>{{end}}
+
+{{define "help"}}{{template "head" "Help"}}
+{{template "nav" .Nav}}
+<main>
+  <h1>Help</h1>
+  <section class="panel howto">
+    <h2>How to</h2>
+    <details open><summary>Add a dev</summary><p>Open <a href="/team">Team</a>, add their name and send them the command you get. Their card fills in as soon as they run it. Only share a command with the person it's for.</p></details>
+    <details><summary>Fix a dev who shows "No report yet"</summary><p>Ask them to open http://localhost:7778 on their computer and press <strong>Sync now</strong>; the page says what's wrong. If it can't reach this dashboard, allow TCP port {{.DashboardsPort}} in this computer's firewall and check that its IP address hasn't changed.</p></details>
+    <details><summary>Keep the address from changing</summary><p>Reserve this computer's IP address in your router. If it changes, devs need a new command from the Team page. Their unsent reports are kept until then.</p></details>
+    <details><summary>Reset a forgotten password</summary><p>Run <code>devpulse setup</code> on this dashboard's computer, enter the same login name and choose a new password. For another manager, you can also remove and add them again on the Team page.</p></details>
+    <details><summary>Free up space</summary><p>In <a href="/settings#storage">Settings</a>, choose a first and last day under <strong>Reclaim space</strong>. You see how much the reports of those days use before you delete anything. Deleted reports can't be brought back.</p></details>
+    <details><summary>Let a dev uninstall devpulse</summary><p>Open <a href="/team">Team</a>, expand <strong>Uninstall token</strong> under their name and send them the token. They run <code>devpulse uninstall</code> and enter it. Press <strong>Remove</strong> afterwards. A dev you have already removed doesn't need a token while this dashboard is running.</p></details>
+    <details><summary>Uninstall this dashboard</summary><p>First give every dev their uninstall token, because you can't look it up here afterwards. Then run <code>devpulse uninstall</code> on this dashboard's computer. It asks before deleting settings and reports; keep them if you may come back.</p></details>
+    <details><summary>Count pull requests</summary><p>Add a read-only GitHub token in <a href="/settings">Settings</a>. Each dev also needs their GitHub username in their own settings.</p></details>
+    {{template "update-howto" .}}
+  </section>
+  <section class="panel">
+    <h2>Commands</h2>
+    <p class="muted">You rarely need these. Run them in a terminal on this dashboard's computer.</p>
+    <div class="scroll"><table class="commands"><tbody>
+      <tr><td><code>devpulse setup</code></td><td>Set up the dashboard again, or reset your password</td></tr>
+      <tr><td><code>devpulse serve</code></td><td>Run the dashboard in this terminal, to see why it won't start</td></tr>
+      <tr><td><code>devpulse tray</code></td><td>Show the tray icon again after Quit, while the terminal stays open (Linux, Windows)</td></tr>
+      <tr><td><code>devpulse uninstall</code></td><td>Remove devpulse from this computer</td></tr>
+      <tr><td><code>devpulse version</code></td><td>Show the installed version</td></tr>
+    </tbody></table></div>
+  </section>
+</main>
+{{template "copy-script"}}
+</body></html>{{end}}
+
+{{define "dev-help"}}{{template "head" "Help"}}
+{{template "dev-nav" .Nav}}
+<main>
+  <h1>Help</h1>
+  <section class="panel howto">
+    <h2>How to</h2>
+    <details open><summary>Send an update to your manager</summary><p>Write it on <a href="/">Today</a> and press <strong>Send update</strong>. You can change it as often as you like during the day.</p></details>
+    <details><summary>Sync your numbers</summary><p>They sync by themselves every {{.SyncMinutes}} minutes. Press <strong>Sync now</strong> to send them right away. If the team dashboard can't be reached, they're kept and sent later.</p></details>
+    <details><summary>Fix missing commits</summary><p>Check in <a href="/settings">Settings</a> that your repo is in the list, and add its folder if it isn't. Commits count when their author email matches <code>git config user.email</code> in that repo.</p></details>
+    <details><summary>Use a second computer</summary><p>Run the same setup command there. Your manager sees one card with both combined.</p></details>
+    <details><summary>Know what is shared</summary><p>Your manager sees sessions, prompts, tokens, commits, pushes, pull requests, repo names and your note. Your prompts and code never leave this computer.</p></details>
+    <details><summary>Uninstall devpulse</summary><p>Ask your manager for your uninstall token, then run <code>devpulse uninstall</code> in a terminal and enter it. If your manager has already removed you from the team, press Enter instead. It stops the automatic sync and asks whether to delete your settings and saved reports too.</p></details>
+    {{template "update-howto" .}}
+  </section>
+  <section class="panel">
+    <h2>Commands</h2>
+    <p class="muted">You rarely need these. Run them in a terminal.</p>
+    <div class="scroll"><table class="commands"><tbody>
+      <tr><td><code>devpulse show</code></td><td>Preview today's report without sending it</td></tr>
+      <tr><td><code>devpulse send</code></td><td>Sync now</td></tr>
+      <tr><td><code>devpulse dev</code></td><td>Run this dashboard in the terminal, to see why it won't start</td></tr>
+      <tr><td><code>devpulse tray</code></td><td>Show the tray icon again after Quit, while the terminal stays open (Linux, Windows)</td></tr>
+      <tr><td><code>devpulse uninstall</code></td><td>Remove devpulse from this computer, with a token from your manager</td></tr>
+      <tr><td><code>devpulse version</code></td><td>Show the installed version</td></tr>
+    </tbody></table></div>
+  </section>
+</main>
+{{template "copy-script"}}
 </body></html>{{end}}

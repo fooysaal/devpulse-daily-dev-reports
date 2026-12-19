@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.1.0-rc5 (2026-12-19)
+
+### New
+- **Help page** on both dashboards, with short how-tos and the commands that are useful for a manager or a dev.
+- **Settings page** on both dashboards. Managers can set a team name, change their own password and add a GitHub token. Devs can choose their git folders and GitHub username.
+- **Reclaim space** in the team dashboard's Settings: choose a date range, see how much its reports use, then delete them.
+- **Uninstall** with `devpulse uninstall`. Devs enter an uninstall token, which the manager finds on the Team page.
+
+### Fixed
+- Updating a computer that is both the manager's and a dev's now restarts both parts on the new version.
+- GitHub usernames with an underscore are accepted.
+- A program left running by a coding agent's command can no longer block syncing.
+- The last working day keeps its numbers when you come back after a long break and your agents have deleted their old logs.
+- A sync no longer leaves OpenCode's background server running.
+
+### Security
+- Both dashboards now cut off large uploads and stalled connections. Before, someone on the network could fill the memory or disk of the manager's computer without logging in.
+- A downloaded folder that contains a `.git` folder can no longer start programs when devpulse counts its commits.
+
 ## v0.1.0-rc4 (2026-12-19)
 
 Set up once, then manage everything from the dashboard.

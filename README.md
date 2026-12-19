@@ -32,6 +32,8 @@ Nothing else needs to be installed. The installer downloads the program for your
 | Login | login name and password | none |
 | Shows | every dev's day, including who hasn't reported | own numbers for today and the last 14 days |
 | Can | add and remove devs and managers | write a note for the manager, sync now |
+| Settings | team name, your password, GitHub token, reclaim space | git folders, GitHub username |
+| Help | how-tos and commands for managers | how-tos and commands for devs |
 
 Reports sync every 30 minutes while the dev's computer is on, and just before midnight. Work done after the last sync is added to the right day the next time the computer is on. If the team dashboard can't be reached, reports are kept and sent later.
 
@@ -45,19 +47,31 @@ The server names each report after the token that sent it, so one dev can't post
 
 **Updating?** Run the same install or setup command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
+**Disk filling up?** Open **Settings** on the team dashboard and choose a first and last day under **Reclaim space**. It shows how much those reports use before you delete anything. Deleted reports can't be brought back.
+
+**Uninstalling?** Run `devpulse uninstall`. It stops the background jobs and removes the program. It asks before deleting settings and saved reports, and keeps them unless you say yes.
+
+- **Devs** are asked for an uninstall token. Your manager finds it on the **Team** page, under your name. If you have already been removed from the team, press Enter instead; this needs the team dashboard to be reachable.
+- **Managers** don't need a token. Before you uninstall the dashboard, give each dev their uninstall token, because you can't look it up afterwards. On a computer that is both, no token is needed and both parts are removed.
+- On Windows, delete `devpulse.exe` yourself at the end; the command prints where it is.
+
 **Devs can't connect?** Allow TCP port 7777 in the manager's firewall (Ubuntu: `sudo ufw allow 7777/tcp`). Reserve the manager's IP address in your router, because devs need a new command if it changes. Unsent reports are kept until then.
 
 ## Commands
 
-```
-devpulse setup    create the team dashboard, or join one with -name -token -server
-devpulse show     preview today's report, sends nothing
-devpulse send     sync your reports now
-devpulse dev      run your personal dashboard and automatic sync
-devpulse tray     show the system tray icon (Linux, Windows)
-devpulse serve    run the team dashboard
-devpulse version  print the version
-```
+You rarely need these: setup starts everything in the background. Both dashboards list them on their **Help** page too.
+
+| Command | Useful for | What it does |
+|---|---|---|
+| `devpulse setup` | manager | create the team dashboard, update it, or reset your password |
+| `devpulse setup -name … -token … -server …` | dev | join a team; the Team page gives you the full command |
+| `devpulse serve` | manager | run the team dashboard in the terminal |
+| `devpulse show` | dev | preview today's report without sending it |
+| `devpulse send` | dev | sync now |
+| `devpulse dev` | dev | run your dashboard and automatic sync in the terminal |
+| `devpulse tray` | both | show the tray icon (Linux, Windows) |
+| `devpulse uninstall` | both | remove devpulse from this computer; devs need a token from their manager |
+| `devpulse version` | both | show the installed version |
 
 All commands take `-config <file>`. The default is `~/.config/devpulse.json` on Linux, `~/Library/Application Support/devpulse.json` on macOS, and `%AppData%\devpulse.json` on Windows.
 
@@ -67,7 +81,7 @@ An agent shows up in the report when it was used today. Only counts and your not
 
 | Agent | Source |
 |---|---|
-| OpenCode | `opencode stats --days 0 --cost --json`, falling back to `opencode api get /api/experimental/session/stats` |
+| OpenCode | `opencode stats --days 0 --cost --json --standalone`, falling back to `opencode api get /api/experimental/session/stats` |
 | Claude Code | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects` (or `CLAUDE_CONFIG_DIR`). A prompt is a record with `origin.kind = "human"`; summaries Claude Code writes itself are not counted. Tokens are deduped by message id, and subagent usage is included. |
 | Codex | `~/.codex/sessions` and `archived_sessions` (or `CODEX_HOME`). A prompt is an `event_msg` with type `user_message`. Tokens are today's increase in `token_count` → `total_token_usage`. |
 | Gemini CLI | `~/.gemini/tmp/*/chats/` (`.jsonl`, plus legacy `.json`). A prompt is a `user` message; tokens come from `gemini` messages. |
@@ -78,7 +92,7 @@ In the report, "in" means fresh input (input plus cache writes), and cache reads
 |---|---|
 | Commits | `git log --all` for the day, from local midnight, author = the repo's `user.email`, across every repo found under `roots` (2 levels deep). |
 | Pushes | `update by push` entries in the remote-tracking reflogs for the day. Only pushes made from that machine are counted. |
-| PRs | Counted on the server through the GitHub search API. Needs a GitHub token on the Team page and a GitHub username in the dev's settings, filled in automatically when the `gh` tool is logged in; shown as `n/a` otherwise. |
+| PRs | Counted on the server through the GitHub search API. Needs a GitHub token in the team dashboard's Settings and a GitHub username in the dev's settings, filled in automatically when the `gh` tool is logged in; shown as `n/a` otherwise. |
 
 ## How it runs
 
@@ -100,6 +114,7 @@ Setup and the dashboards write this file for you, with owner-only permissions be
   "machine": "set by setup, tells a dev's computers apart",
   "dev_listen": "127.0.0.1:7778",
 
+  "team_name": "shown at the top of the team dashboard",
   "managers": { "admin": "password hash, set by setup or the Team page" },
   "tokens": { "Dev 1": "token-1", "Dev 2": "token-2" },
   "listen": ":7777",
@@ -109,6 +124,10 @@ Setup and the dashboards write this file for you, with owner-only permissions be
 ```
 
 The first block is for a dev; the second is for the team dashboard. Leave out `roots` to look for repos in the folders of your home directory.
+
+## Use it on a network you trust
+
+On a LAN the dashboard uses plain http, so anyone who can watch the network traffic can read passwords and dev tokens. Use it only on a private network you trust, not on public or guest Wi-Fi, and choose a password you don't use anywhere else. For anything else, use https as described below.
 
 ## Going online instead of LAN
 

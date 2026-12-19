@@ -1,12 +1,14 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -245,5 +247,115 @@ func TestServerAddressKeepsPort80(t *testing.T) {
 		if got := serverAddress(request); got != want || normalizeServer(got) != want {
 			t.Errorf("serverAddress for %s = %s, then %s", host, got, normalizeServer(got))
 		}
+	}
+}
+
+func TestManagerSettings(t *testing.T) {
+	server := startTeamServer(t, Config{DashboardUser: "boss", DashboardPassword: "old-password"})
+	here, elsewhere := server.browser(), server.browser()
+	for _, browser := range []*http.Client{here, elsewhere} {
+		server.post(browser, "/login", url.Values{"name": {"boss"}, "password": {"old-password"}})
+	}
+
+	_, body := server.post(here, "/settings/team", url.Values{"name": {"Web <Team>"}})
+	expectText(t, body, "Saved.")
+	expectText(t, body, "<strong>Web &lt;Team&gt;</strong>")
+
+	_, body = server.post(here, "/settings/password", url.Values{"current": {"wrong"}, "password": {"new-password"}})
+	expectText(t, body, "current password isn")
+	_, body = server.post(here, "/settings/password", url.Values{"current": {"old-password"}, "password": {"short"}})
+	expectText(t, body, "at least 8")
+	_, body = server.post(here, "/settings/password", url.Values{"current": {"old-password"}, "password": {"new-password"}})
+	expectText(t, body, "Saved.")
+	_, body = server.get(elsewhere, "/")
+	expectText(t, body, "Login name")
+	_, body = server.post(elsewhere, "/login", url.Values{"name": {"boss"}, "password": {"new-password"}})
+	expectText(t, body, "Log out boss")
+
+	_, body = server.get(here, "/help")
+	expectText(t, body, "devpulse serve")
+	_, body = server.get(server.browser(), "/settings")
+	expectText(t, body, "Login name")
+}
+
+type endlessZeros struct{ read int }
+
+func (z *endlessZeros) Read(p []byte) (int, error) {
+	if z.read > 10<<20 {
+		return 0, io.EOF
+	}
+	clear(p)
+	z.read += len(p)
+	return len(p), nil
+}
+
+func TestLargeUploadsAreCutOff(t *testing.T) {
+	team := newTeamDashboard(startTeamServer(t, Config{}).configPath, t.TempDir())
+	dev := &devDashboard{configPath: filepath.Join(t.TempDir(), "devpulse.json"), dataDir: t.TempDir()}
+	for path, handler := range map[string]http.Handler{"/login": team.handler(), "/settings": dev.handler()} {
+		upload := &endlessZeros{}
+		body := io.MultiReader(strings.NewReader("--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f\"\r\n\r\n"), upload)
+		request := httptest.NewRequest(http.MethodPost, "http://localhost"+path, body)
+		request.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+		if upload.read > 2*maxRequestBytes {
+			t.Errorf("%s read %d bytes of an upload, want at most %d", path, upload.read, maxRequestBytes)
+		}
+	}
+}
+
+func TestIncompleteFormsChangeNothing(t *testing.T) {
+	server := startTeamServer(t, Config{DashboardUser: "boss", DashboardPassword: "boss-password", GitHubToken: "keep-me"})
+	browser := server.browser()
+	server.post(browser, "/login", url.Values{"name": {"boss"}, "password": {"boss-password"}})
+
+	status, _ := server.post(browser, "/settings/github", url.Values{"token": {strings.Repeat("x", maxRequestBytes)}})
+	if status != http.StatusRequestEntityTooLarge || server.config().GitHubToken != "keep-me" {
+		t.Errorf("too large form: status %d, token %q", status, server.config().GitHubToken)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/settings/github", io.MultiReader(strings.NewReader("token=ab"), errorReader{}))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recorder := httptest.NewRecorder()
+	protect(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("a cut-off form reached the handler") })).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Errorf("cut-off form: status %d", recorder.Code)
+	}
+}
+
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestPasswordChangeIsLimited(t *testing.T) {
+	server := startTeamServer(t, Config{DashboardUser: "boss", DashboardPassword: "boss-password"})
+	browser := server.browser()
+	server.post(browser, "/login", url.Values{"name": {"boss"}, "password": {"boss-password"}})
+	var tries sync.WaitGroup
+	for range maxFailedLogins {
+		tries.Go(func() {
+			server.post(browser, "/settings/password", url.Values{"current": {"wrong"}, "password": {"new-password"}})
+		})
+	}
+	tries.Wait()
+	_, body := server.post(browser, "/settings/password", url.Values{"current": {"boss-password"}, "password": {"new-password"}})
+	expectText(t, body, "Too many wrong passwords")
+}
+
+func TestPasswordChangeCannotRestoreARemovedManager(t *testing.T) {
+	var config Config
+	if err := setManagerPassword(&config, "removed", "old-password"); err != nil {
+		t.Fatal(err)
+	}
+	server := startTeamServer(t, Config{Managers: map[string]string{"boss": config.Managers["removed"]}})
+	form := url.Values{"current": {"old-password"}, "password": {"new-password"}}
+	request := httptest.NewRequest(http.MethodPost, "/settings/password", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recorder := httptest.NewRecorder()
+
+	newTeamDashboard(server.configPath, server.dataDir).changePassword(recorder, request, config, "removed")
+	expectText(t, recorder.Body.String(), "changed or removed")
+	if _, found := server.config().Managers["removed"]; found {
+		t.Error("the removed manager is back")
 	}
 }

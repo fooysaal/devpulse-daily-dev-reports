@@ -48,6 +48,22 @@ func (a *AgentStats) addTokens(t Tokens) {
 	a.Tokens.Cache.Write += t.Cache.Write
 }
 
+func largerCounts(stored, recounted AgentStats) AgentStats {
+	larger := recounted
+	larger.Sessions = max(stored.Sessions, recounted.Sessions)
+	larger.Prompts = max(stored.Prompts, recounted.Prompts)
+	larger.Cost = max(stored.Cost, recounted.Cost)
+	larger.Tokens.Input = max(stored.Tokens.Input, recounted.Tokens.Input)
+	larger.Tokens.Output = max(stored.Tokens.Output, recounted.Tokens.Output)
+	larger.Tokens.Reasoning = max(stored.Tokens.Reasoning, recounted.Tokens.Reasoning)
+	larger.Tokens.Cache.Read = max(stored.Tokens.Cache.Read, recounted.Tokens.Cache.Read)
+	larger.Tokens.Cache.Write = max(stored.Tokens.Cache.Write, recounted.Tokens.Cache.Write)
+	if stored.Note == "" {
+		larger.Note = ""
+	}
+	return larger
+}
+
 func installedAgents() []string {
 	home, _ := os.UserHomeDir()
 	var names []string
@@ -100,7 +116,7 @@ func collectOpenCode(day period) *AgentStats {
 
 	if time.Now().Before(day.end) {
 		stats := AgentStats{}
-		if out, err := run("", "opencode", "stats", "--days", "0", "--cost", "--json"); err == nil && json.Unmarshal([]byte(out), &stats) == nil {
+		if out, err := runOpenCode("stats", "--days", "0", "--cost", "--json"); err == nil && json.Unmarshal([]byte(out), &stats) == nil {
 			stats.Name = "OpenCode"
 			return &stats
 		}
@@ -116,13 +132,21 @@ func collectOpenCode(day period) *AgentStats {
 	var wrapped struct {
 		Data *AgentStats `json:"data"`
 	}
-	if out, err := run("", "opencode", "api", "get", path); err == nil && json.Unmarshal([]byte(out), &wrapped) == nil && wrapped.Data != nil {
+	if out, err := runOpenCode("api", "get", path); err == nil && json.Unmarshal([]byte(out), &wrapped) == nil && wrapped.Data != nil {
 		wrapped.Data.Name = "OpenCode"
 		return wrapped.Data
 	}
 
 	version, _ := run("", "opencode", "--version")
 	return &AgentStats{Name: "OpenCode", Note: "stats unavailable (" + strings.TrimSpace(version) + ")"}
+}
+
+// runOpenCode asks for a private server where the installed version has that option, because otherwise opencode starts a shared one that keeps running.
+func runOpenCode(args ...string) (string, error) {
+	if help, _ := run("", "opencode", "stats", "--help"); strings.Contains(help, "--standalone") {
+		args = append(args, "--standalone")
+	}
+	return run("", "opencode", args...)
 }
 
 func claudeRoots(home string) []string {

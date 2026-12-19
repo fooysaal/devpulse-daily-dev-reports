@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultListen    = ":7777"
-	maxReportBytes   = 64 << 10
+	maxRequestBytes  = 64 << 10
 	maxNameChars     = 40
 	minPasswordChars = 8
 	passwordHashRuns = 600_000
@@ -38,6 +38,8 @@ const (
 	sessionLifetime  = 30 * 24 * time.Hour
 	maxFailedLogins  = 10
 	failedLoginPause = time.Minute
+	requestTimeout   = 30 * time.Second
+	idleTimeout      = 2 * time.Minute
 )
 
 //go:embed pages.html
@@ -45,11 +47,12 @@ var pagesHTML string
 
 var (
 	unsafeFileChars = regexp.MustCompile(`[^\p{L}\p{M}\p{N}_-]`)
-	githubUsername  = regexp.MustCompile(`^[A-Za-z0-9-]{1,39}$`)
+	githubUsername  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,39}$`)
 	pages           = template.Must(template.New("pages").Funcs(template.FuncMap{
 		"tokens": tokenSummary,
 		"prs":    prCount,
 		"repo":   repoSummary,
+		"link":   newNavLink,
 	}).Parse(pagesHTML))
 )
 
@@ -92,8 +95,36 @@ func serve(configPath, addr, dataDir string) error {
 	}
 	dashboard := newTeamDashboard(configPath, dataDir)
 	log.Printf("devpulse %s serving on %s, reports in %s", version, addr, dataDir)
-	server := &http.Server{Addr: addr, Handler: dashboard.handler(), ReadHeaderTimeout: 10 * time.Second}
+	server := newServer(dashboard.handler())
+	server.Addr = addr
 	return server.ListenAndServe()
+}
+
+func newServer(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: requestTimeout, IdleTimeout: idleTimeout}
+}
+
+func protect(handler http.Handler) http.Handler {
+	return http.MaxBytesHandler(http.NewCrossOriginProtection().Handler(onlyCompleteForms(handler)), maxRequestBytes)
+}
+
+// onlyCompleteForms rejects a form that is too large or was cut off, because r.FormValue hides that and would let empty values overwrite saved ones.
+func onlyCompleteForms(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := r.ParseForm()
+		if err == nil {
+			err = r.ParseMultipartForm(maxRequestBytes)
+		}
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
+			http.Error(w, "that is too large", http.StatusRequestEntityTooLarge)
+		case err != nil && !errors.Is(err, http.ErrNotMultipart):
+			http.Error(w, "the form did not arrive completely; go back and try again", http.StatusBadRequest)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
 }
 
 func (t *teamDashboard) handler() http.Handler {
@@ -109,8 +140,13 @@ func (t *teamDashboard) handler() http.Handler {
 	mux.HandleFunc("POST /team/devs/remove", t.managersOnly(t.removeDev))
 	mux.HandleFunc("POST /team/managers", t.managersOnly(t.addManager))
 	mux.HandleFunc("POST /team/managers/remove", t.managersOnly(t.removeManager))
-	mux.HandleFunc("POST /team/github", t.managersOnly(t.saveGitHubToken))
-	return http.NewCrossOriginProtection().Handler(mux)
+	mux.HandleFunc("GET /settings", t.managersOnly(t.showSettings))
+	mux.HandleFunc("POST /settings/team", t.managersOnly(t.saveTeamName))
+	mux.HandleFunc("POST /settings/password", t.managersOnly(t.changePassword))
+	mux.HandleFunc("POST /settings/github", t.managersOnly(t.saveGitHubToken))
+	mux.HandleFunc("POST /settings/reclaim", t.managersOnly(t.reclaimSpace))
+	mux.HandleFunc("GET /help", t.managersOnly(t.showHelp))
+	return protect(mux)
 }
 
 func answerHealth(configPath string) http.HandlerFunc {
@@ -219,8 +255,8 @@ func (t *teamDashboard) logIn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	t.sessions[id] = session{manager: name, passwordHash: passwordHash, expires: expires}
-	delete(t.failures, address)
 	t.mu.Unlock()
+	t.forgetFailedLogins(address)
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/", Expires: expires, HttpOnly: true, Secure: scheme(r) == "https", SameSite: http.SameSiteLaxMode})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -240,6 +276,12 @@ func (t *teamDashboard) mayTryLogin(address string) bool {
 	}
 	t.failures[address] = loginFailures{count: failed.count + 1, last: time.Now()}
 	return true
+}
+
+func (t *teamDashboard) forgetFailedLogins(address string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.failures, address)
 }
 
 func (t *teamDashboard) logOut(w http.ResponseWriter, r *http.Request) {
@@ -289,9 +331,24 @@ type devCard struct {
 	Report *Report
 }
 
+type navLink struct {
+	Address string
+	Label   string
+	Current bool
+}
+
+func newNavLink(address, label string, current bool) navLink {
+	return navLink{Address: address, Label: label, Current: current}
+}
+
 type navBar struct {
-	Page    string
-	Manager string
+	Page     string
+	Title    string
+	Username string
+}
+
+func teamNav(page string, config Config, manager string) navBar {
+	return navBar{Page: page, Title: firstNonEmpty(config.TeamName, "devpulse"), Username: manager}
 }
 
 type overviewPage struct {
@@ -313,7 +370,7 @@ func (t *teamDashboard) showOverview(w http.ResponseWriter, r *http.Request, con
 	}
 	reports := loadReports(t.dataDir, date)
 	renderPage(w, "overview", overviewPage{
-		Nav:      navBar{Page: "overview", Manager: manager},
+		Nav:      teamNav("overview", config, manager),
 		Date:     date,
 		IsToday:  date == today,
 		HasDevs:  len(config.Tokens) > 0,
@@ -371,7 +428,7 @@ func mergeComputers(reports []Report) Report {
 	slices.SortFunc(reports, func(a, b Report) int { return strings.Compare(a.Machine, b.Machine) })
 	merged := reports[0]
 	merged.Agents = teamTotals(reports).Agents
-	merged.Repos, merged.Commits, merged.Pushes = nil, 0, 0
+	merged.Repos = nil
 	var notes []string
 	for _, report := range reports {
 		if report.SentAt.After(merged.SentAt) {
@@ -383,7 +440,7 @@ func mergeComputers(reports []Report) Report {
 		if report.Note != "" && !slices.Contains(notes, report.Note) {
 			notes = append(notes, report.Note)
 		}
-		for _, repo := range report.Repos {
+		for _, repo := range addUpSameNames(report.Repos) {
 			index := slices.IndexFunc(merged.Repos, func(other RepoStats) bool { return other.Name == repo.Name })
 			if index < 0 {
 				merged.Repos = append(merged.Repos, repo)
@@ -395,11 +452,31 @@ func mergeComputers(reports []Report) Report {
 		}
 	}
 	merged.Note = strings.Join(notes, "\n")
-	for _, repo := range merged.Repos {
-		merged.Commits += repo.Commits
-		merged.Pushes += repo.Pushes
-	}
+	merged.addUpRepos()
 	return merged
+}
+
+// addUpSameNames combines repos in folders with the same name, such as work/api and personal/api, so that comparing by name can't mix them up.
+func addUpSameNames(repos []RepoStats) []RepoStats {
+	var combined []RepoStats
+	for _, repo := range repos {
+		index := slices.IndexFunc(combined, func(other RepoStats) bool { return other.Name == repo.Name })
+		if index < 0 {
+			combined = append(combined, repo)
+			continue
+		}
+		combined[index].Commits += repo.Commits
+		combined[index].Pushes += repo.Pushes
+	}
+	return combined
+}
+
+func (r *Report) addUpRepos() {
+	r.Commits, r.Pushes = 0, 0
+	for _, repo := range r.Repos {
+		r.Commits += repo.Commits
+		r.Pushes += repo.Pushes
+	}
 }
 
 type setupCommand struct {
@@ -408,21 +485,21 @@ type setupCommand struct {
 }
 
 type devAccess struct {
-	Name    string
-	Unix    setupCommand
-	Windows setupCommand
-	Open    bool
+	Name      string
+	Unix      setupCommand
+	Windows   setupCommand
+	Uninstall setupCommand
+	Open      bool
 }
 
 type teamPage struct {
-	Nav            navBar
-	Manager        string
-	Managers       []string
-	Devs           []devAccess
-	HasGitHubToken bool
-	MinPassword    int
-	MaxName        int
-	Error          string
+	Nav         navBar
+	Manager     string
+	Managers    []string
+	Devs        []devAccess
+	MinPassword int
+	MaxName     int
+	Error       string
 }
 
 func (t *teamDashboard) showTeam(w http.ResponseWriter, r *http.Request, config Config, manager string) {
@@ -431,22 +508,22 @@ func (t *teamDashboard) showTeam(w http.ResponseWriter, r *http.Request, config 
 
 func renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, problem string) {
 	data := teamPage{
-		Nav:            navBar{Page: "team", Manager: manager},
-		Manager:        manager,
-		Managers:       sortedKeys(config.Managers),
-		HasGitHubToken: config.GitHubToken != "",
-		MinPassword:    minPasswordChars,
-		MaxName:        maxNameChars,
-		Error:          problem,
+		Nav:         teamNav("team", config, manager),
+		Manager:     manager,
+		Managers:    sortedKeys(config.Managers),
+		MinPassword: minPasswordChars,
+		MaxName:     maxNameChars,
+		Error:       problem,
 	}
 	server := serverAddress(r)
 	for _, name := range sortedKeys(config.Tokens) {
 		unix, windows := devCommands(name, config.Tokens[name], server)
 		data.Devs = append(data.Devs, devAccess{
-			Name:    name,
-			Unix:    setupCommand{Label: "Linux or macOS (Terminal)", Command: unix},
-			Windows: setupCommand{Label: "Windows (PowerShell)", Command: windows},
-			Open:    name == r.URL.Query().Get("added"),
+			Name:      name,
+			Unix:      setupCommand{Label: "Linux or macOS (Terminal)", Command: unix},
+			Windows:   setupCommand{Label: "Windows (PowerShell)", Command: windows},
+			Uninstall: setupCommand{Label: "Uninstall token", Command: uninstallToken(config.Tokens[name])},
+			Open:      name == r.URL.Query().Get("added"),
 		})
 	}
 	if problem != "" {
@@ -462,6 +539,126 @@ func (t *teamDashboard) changeTeam(w http.ResponseWriter, r *http.Request, manag
 		return
 	}
 	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+type settingsPage struct {
+	Nav            navBar
+	TeamName       string
+	HasGitHubToken bool
+	MinPassword    int
+	MaxName        int
+	Storage        storagePanel
+	Saved          bool
+	Error          string
+}
+
+func (t *teamDashboard) showSettings(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	t.renderSettings(w, r, config, manager, "")
+}
+
+func (t *teamDashboard) renderSettings(w http.ResponseWriter, r *http.Request, config Config, manager, problem string) {
+	storage, err := newStoragePanel(t.dataDir, r.URL.Query())
+	if err != nil {
+		problem = firstNonEmpty(problem, err.Error())
+	}
+	if problem != "" {
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	renderPage(w, "settings", settingsPage{
+		Nav:            teamNav("settings", config, manager),
+		TeamName:       config.TeamName,
+		HasGitHubToken: config.GitHubToken != "",
+		MinPassword:    minPasswordChars,
+		MaxName:        maxNameChars,
+		Storage:        storage,
+		Saved:          r.URL.Query().Has("saved"),
+		Error:          problem,
+	})
+}
+
+func (t *teamDashboard) changeSettings(w http.ResponseWriter, r *http.Request, manager string, change func(*Config) error) {
+	if err := updateConfig(t.configPath, change); err != nil {
+		config, _ := loadConfig(t.configPath)
+		t.renderSettings(w, r, config, manager, err.Error())
+		return
+	}
+	http.Redirect(w, r, "/settings?saved", http.StatusSeeOther)
+}
+
+func (t *teamDashboard) saveTeamName(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	name := strings.TrimSpace(r.FormValue("name"))
+	t.changeSettings(w, r, manager, func(config *Config) error {
+		if utf8.RuneCountInString(name) > maxNameChars || strings.ContainsFunc(name, unicode.IsControl) {
+			return fmt.Errorf("Use a name of up to %d characters.", maxNameChars)
+		}
+		config.TeamName = name
+		return nil
+	})
+}
+
+func (t *teamDashboard) changePassword(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	address := hostName(r.RemoteAddr)
+	if !t.mayTryLogin(address) {
+		t.renderSettings(w, r, config, manager, "Too many wrong passwords. Wait a minute, then try again.")
+		return
+	}
+	currentHash := config.Managers[manager]
+	if !passwordMatches(currentHash, r.FormValue("current")) {
+		time.Sleep(failedLoginDelay)
+		t.renderSettings(w, r, config, manager, "Your current password isn't right.")
+		return
+	}
+	t.forgetFailedLogins(address)
+	password := r.FormValue("password")
+	t.changeSettings(w, r, manager, func(config *Config) error {
+		if config.Managers[manager] != currentHash {
+			return errors.New("Your login was changed or removed in the meantime. Log in again.")
+		}
+		if err := checkPassword(password); err != nil {
+			return err
+		}
+		if err := setManagerPassword(config, manager, password); err != nil {
+			return err
+		}
+		t.keepLoggedIn(r, config.Managers[manager])
+		return nil
+	})
+}
+
+// keepLoggedIn updates only the session that changed the password, so every other one is logged out.
+func (t *teamDashboard) keepLoggedIn(r *http.Request, passwordHash string) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	current := t.sessions[cookie.Value]
+	current.passwordHash = passwordHash
+	t.sessions[cookie.Value] = current
+}
+
+type helpPage struct {
+	Nav            navBar
+	UpdateUnix     setupCommand
+	UpdateWindows  setupCommand
+	SyncMinutes    int
+	DashboardsPort string
+}
+
+func (t *teamDashboard) showHelp(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	help := newHelpPage(teamNav("help", config, manager))
+	help.DashboardsPort = listenPort(config.Listen)
+	renderPage(w, "help", help)
+}
+
+func newHelpPage(nav navBar) helpPage {
+	return helpPage{
+		Nav:           nav,
+		UpdateUnix:    setupCommand{Label: "Linux or macOS (Terminal)", Command: "curl -fsSL " + installScriptURL + " | sh"},
+		UpdateWindows: setupCommand{Label: "Windows (PowerShell)", Command: "irm " + installPowerShellURL + " | iex"},
+		SyncMinutes:   int(syncInterval.Minutes()),
+	}
 }
 
 func (t *teamDashboard) addDev(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
@@ -509,7 +706,7 @@ func (t *teamDashboard) removeManager(w http.ResponseWriter, r *http.Request, _ 
 }
 
 func (t *teamDashboard) saveGitHubToken(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
-	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+	t.changeSettings(w, r, manager, func(config *Config) error {
 		config.GitHubToken = strings.TrimSpace(r.FormValue("token"))
 		return nil
 	})
@@ -601,7 +798,7 @@ func (t *teamDashboard) receiveReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var report Report
-	err = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxReportBytes)).Decode(&report)
+	err = json.NewDecoder(r.Body).Decode(&report)
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		http.Error(w, "report too large", http.StatusRequestEntityTooLarge)

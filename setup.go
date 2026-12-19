@@ -61,9 +61,37 @@ func setup(config Config, configPath string, joinRequested bool) error {
 		joinRequested = !strings.HasPrefix(strings.ToLower(answer), "y")
 	}
 	if joinRequested {
+		if config.hostsTeam() {
+			if err := startTeamDashboard(config, configPath); err != nil {
+				return err
+			}
+		}
 		return setupDev(config, configPath)
 	}
-	return setupManager(config, configPath)
+	if err := setupManager(config, configPath); err != nil || !config.sendsReports() {
+		return err
+	}
+	fmt.Println()
+	err := setupDev(config, configPath)
+	if errors.Is(err, errAccessRemoved) {
+		fmt.Println("This computer was removed from the team as a dev, so it no longer sends reports.")
+		return startDevDashboard(config, configPath)
+	}
+	return err
+}
+
+func startTeamDashboard(config Config, configPath string) error {
+	if err := startInBackground("devpulse-serve", "serve", configPath, config.teamURL()); err != nil {
+		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse serve", err)
+	}
+	return nil
+}
+
+func startDevDashboard(config Config, configPath string) error {
+	if err := startInBackground("devpulse-dev", "dev", configPath, config.devURL()); err != nil {
+		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse dev", err)
+	}
+	return nil
 }
 
 func setupManager(config Config, configPath string) error {
@@ -96,8 +124,8 @@ func setupManager(config Config, configPath string) error {
 	fmt.Println("\nStarting the dashboard...")
 	host, port := listenHost(config.Listen), listenPort(config.Listen)
 	local := config.teamURL()
-	if err := startInBackground("devpulse-serve", "serve", configPath, local); err != nil {
-		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse serve", err)
+	if err := startTeamDashboard(config, configPath); err != nil {
+		return err
 	}
 
 	fmt.Printf("\nYour dashboard is ready: %s\n", local)
@@ -177,8 +205,8 @@ func setupDev(config Config, configPath string) error {
 	}
 
 	local := config.devURL()
-	if err := startInBackground("devpulse-dev", "dev", configPath, local); err != nil {
-		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse dev", err)
+	if err := startDevDashboard(config, configPath); err != nil {
+		return err
 	}
 	fmt.Printf("\nYou're all set. Your dashboard: %s\nIt syncs every %d minutes while this computer is on.\n", local, int(syncInterval.Minutes()))
 	startTrayIcon(configPath)
@@ -510,10 +538,8 @@ func installLaunchdAgent(name, exe, command, configPath string) error {
 		return err
 	}
 	domain := "gui/" + strconv.Itoa(os.Getuid())
-	oldDaily := filepath.Join(agentsDir, "local.devpulse.plist")
-	if _, err := os.Stat(oldDaily); err == nil && command == "dev" {
-		exec.Command("launchctl", "bootout", domain, oldDaily).Run()
-		os.Remove(oldDaily)
+	if command == "dev" {
+		removeOldDailyAgent(agentsDir, domain)
 	}
 
 	label := "local." + name
@@ -531,21 +557,48 @@ func installLaunchdAgent(name, exe, command, configPath string) error {
 	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
 		return err
 	}
-	exec.Command("launchctl", "bootout", domain, path).Run()
+	stopLaunchdAgent(domain, path)
 	return runCommand("launchctl", "bootstrap", domain, path)
+}
+
+func removeOldDailyAgent(agentsDir, domain string) {
+	oldDaily := filepath.Join(agentsDir, "local.devpulse.plist")
+	if _, err := os.Stat(oldDaily); err != nil {
+		return
+	}
+	stopLaunchdAgent(domain, oldDaily)
+	os.Remove(oldDaily)
+}
+
+func stopLaunchdAgent(domain, path string) {
+	exec.Command("launchctl", "bootout", domain, path).Run()
 }
 
 // installStartupScript uses the Startup folder because a logon task can need an administrator,
 // and a script because starting the exe directly would leave a console window open.
 func installStartupScript(name, exe, command, configPath string) error {
-	configDir, err := os.UserConfigDir()
+	startupDir, err := windowsStartupDir()
 	if err != nil {
 		return err
 	}
-	startupDir := filepath.Join(configDir, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
 	if err := os.MkdirAll(startupDir, 0o755); err != nil {
 		return err
 	}
+	stopWindowsJob(name, command)
+
+	path := filepath.Join(startupDir, name+".vbs")
+	if err := os.WriteFile(path, utf16File(startupScript(exe, command, configPath)), 0o644); err != nil {
+		return err
+	}
+	return runCommand("wscript", path)
+}
+
+func windowsStartupDir() (string, error) {
+	configDir, err := os.UserConfigDir()
+	return filepath.Join(configDir, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"), err
+}
+
+func stopWindowsJob(name, command string) {
 	oldTask := name
 	if command == "dev" {
 		oldTask = "devpulse"
@@ -553,12 +606,6 @@ func installStartupScript(name, exe, command, configPath string) error {
 	exec.Command("schtasks", "/delete", "/f", "/tn", oldTask).Run()
 	stopRunning := fmt.Sprintf("Get-CimInstance Win32_Process -Filter \"Name='devpulse.exe'\" | Where-Object { $_.ProcessId -ne %d -and $_.CommandLine -like '* %s -config *' } | ForEach-Object { Stop-Process -Force -Id $_.ProcessId }", os.Getpid(), command)
 	exec.Command("powershell", "-NoProfile", "-Command", stopRunning).Run()
-
-	path := filepath.Join(startupDir, name+".vbs")
-	if err := os.WriteFile(path, utf16File(startupScript(exe, command, configPath)), 0o644); err != nil {
-		return err
-	}
-	return runCommand("wscript", path)
 }
 
 func startupScript(exe, command, configPath string) string {

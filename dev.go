@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -74,11 +75,35 @@ func finishPreviousDay(config Config, dataDir string, now time.Time) error {
 		if !report.SentAt.Before(day.end) {
 			return nil
 		}
-		finished := collectDay(config, day, now)
+		finished := keepLargerCounts(report, collectDay(config, day, now))
 		finished.Note = report.Note
 		return writeJSON(myReportPath(dataDir, finished.Date), finished)
 	}
 	return nil
+}
+
+// keepLargerCounts protects a day's numbers from a recount after agents deleted old logs or branches were pruned.
+func keepLargerCounts(stored, recounted Report) Report {
+	for _, agent := range stored.Agents {
+		index := slices.IndexFunc(recounted.Agents, func(other AgentStats) bool { return other.Name == agent.Name })
+		if index < 0 {
+			recounted.Agents = append(recounted.Agents, agent)
+		} else {
+			recounted.Agents[index] = largerCounts(agent, recounted.Agents[index])
+		}
+	}
+	recounted.Repos = addUpSameNames(recounted.Repos)
+	for _, repo := range addUpSameNames(stored.Repos) {
+		index := slices.IndexFunc(recounted.Repos, func(other RepoStats) bool { return other.Name == repo.Name })
+		if index < 0 {
+			recounted.Repos = append(recounted.Repos, repo)
+			continue
+		}
+		recounted.Repos[index].Commits = max(recounted.Repos[index].Commits, repo.Commits)
+		recounted.Repos[index].Pushes = max(recounted.Repos[index].Pushes, repo.Pushes)
+	}
+	recounted.addUpRepos()
+	return recounted
 }
 
 func loadMyReports(dataDir string) []Report {
@@ -112,8 +137,7 @@ func serveDev(configPath, addr, dataDir string) error {
 	dashboard := &devDashboard{configPath: configPath, dataDir: dataDir}
 	go dashboard.syncForever()
 	log.Printf("devpulse %s personal dashboard on http://%s", version, addr)
-	server := &http.Server{Handler: dashboard.handler(), ReadHeaderTimeout: 10 * time.Second}
-	return server.Serve(listener)
+	return newServer(dashboard.handler()).Serve(listener)
 }
 
 func (d *devDashboard) handler() http.Handler {
@@ -126,8 +150,10 @@ func (d *devDashboard) handler() http.Handler {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("POST /note", d.saveNote)
-	mux.HandleFunc("POST /github", d.saveGitHub)
-	return onlyFromThisComputer(http.NewCrossOriginProtection().Handler(mux))
+	mux.HandleFunc("GET /settings", d.showSettings)
+	mux.HandleFunc("POST /settings", d.saveSettings)
+	mux.HandleFunc("GET /help", d.showHelp)
+	return onlyFromThisComputer(protect(mux))
 }
 
 // onlyFromThisComputer rejects other host names so a website can't reach this page by pointing its own domain at 127.0.0.1.
@@ -227,22 +253,89 @@ func (d *devDashboard) saveNote(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
-func (d *devDashboard) saveGitHub(w http.ResponseWriter, r *http.Request) {
-	username := strings.TrimSpace(r.FormValue("github"))
-	if username != "" && !githubUsername.MatchString(username) {
-		http.Error(w, "that isn't a valid GitHub username", http.StatusBadRequest)
+type devSettingsPage struct {
+	Nav    navBar
+	GitHub string
+	Roots  string
+	Repos  []string
+	Server string
+	Saved  bool
+	Error  string
+}
+
+func devNav(page string, config Config) navBar {
+	return navBar{Page: page, Title: "devpulse", Username: config.Name}
+}
+
+func (d *devDashboard) showSettings(w http.ResponseWriter, r *http.Request) {
+	config, err := loadConfig(d.configPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	err := updateConfig(d.configPath, func(config *Config) error {
-		config.GitHub = username
-		return nil
+	renderPage(w, "dev-settings", devSettingsPage{
+		Nav:    devNav("settings", config),
+		GitHub: config.GitHub,
+		Roots:  strings.Join(config.Roots, "\n"),
+		Repos:  findRepos(config.Roots),
+		Server: config.Server,
+		Saved:  r.URL.Query().Has("saved"),
 	})
+}
+
+func (d *devDashboard) saveSettings(w http.ResponseWriter, r *http.Request) {
+	github, rootsText := strings.TrimSpace(r.FormValue("github")), r.FormValue("roots")
+	roots, err := checkDevSettings(github, rootsText)
+	if err == nil {
+		err = updateConfig(d.configPath, func(config *Config) error {
+			config.GitHub, config.Roots = github, roots
+			return nil
+		})
+	}
 	if err != nil {
-		http.Error(w, "could not save: "+err.Error(), http.StatusInternalServerError)
+		config, _ := loadConfig(d.configPath)
+		w.WriteHeader(http.StatusBadRequest)
+		renderPage(w, "dev-settings", devSettingsPage{
+			Nav:    devNav("settings", config),
+			GitHub: github,
+			Roots:  rootsText,
+			Repos:  findRepos(config.Roots),
+			Server: config.Server,
+			Error:  err.Error(),
+		})
 		return
 	}
 	d.sync()
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings?saved", http.StatusSeeOther)
+}
+
+func checkDevSettings(github, rootsText string) (roots []string, err error) {
+	if github != "" && !githubUsername.MatchString(github) {
+		return nil, errors.New("That isn't a valid GitHub username.")
+	}
+	for line := range strings.Lines(rootsText) {
+		root := strings.TrimSpace(line)
+		if root == "" {
+			continue
+		}
+		if !filepath.IsAbs(expandHome(root)) {
+			return nil, fmt.Errorf("Use the full path of %s, or start it with ~/.", root)
+		}
+		if !isDir(expandHome(root)) {
+			return nil, fmt.Errorf("There is no folder called %s on this computer.", root)
+		}
+		roots = append(roots, root)
+	}
+	return roots, nil
+}
+
+func (d *devDashboard) showHelp(w http.ResponseWriter, r *http.Request) {
+	config, err := loadConfig(d.configPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	renderPage(w, "dev-help", newHelpPage(devNav("help", config)))
 }
 
 type syncState struct {
@@ -273,7 +366,7 @@ type historyChart struct {
 }
 
 type devPage struct {
-	Config       Config
+	Nav          navBar
 	Today        Report
 	Days         []Report
 	Charts       []historyChart
@@ -296,7 +389,7 @@ func (d *devDashboard) showPage(w http.ResponseWriter, r *http.Request) {
 	reports := loadMyReports(d.dataDir)
 	days := lastDays(reports, now)
 	data := devPage{
-		Config:       config,
+		Nav:          devNav("today", config),
 		Today:        days[len(days)-1],
 		Days:         days,
 		MaxNoteChars: maxNoteChars,

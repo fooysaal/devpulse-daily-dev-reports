@@ -126,3 +126,24 @@ func TestGemini(t *testing.T) {
 		t.Errorf("tokens = %+v", got)
 	}
 }
+
+func TestOpenCodeRunsWithoutASharedServer(t *testing.T) {
+	for name, script := range map[string]string{
+		"current version": `case "$*" in *--help) echo '  --standalone  private server';; *--standalone) echo '{"prompts":7}';; *) touch "$0.shared";; esac`,
+		"failing version": `case "$*" in *--help) echo '  --standalone  private server';; api*--standalone) echo '{"data":{"prompts":7}}';; *--standalone) exit 1;; *--version) ;; *) touch "$0.shared";; esac`,
+		"older version":   `case "$*" in *--help) echo '  --json';; *--standalone) exit 1;; *) echo '{"prompts":7}'; sleep 4 & esac`,
+	} {
+		dir := t.TempDir()
+		program := filepath.Join(dir, "opencode")
+		if err := os.WriteFile(program, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+":/usr/bin:/bin")
+		if stats := collectOpenCode(dayOf(time.Now())); stats == nil || stats.Prompts != 7 {
+			t.Errorf("%s: stats = %+v, want 7 prompts", name, stats)
+		}
+		if _, err := os.Stat(program + ".shared"); err == nil {
+			t.Errorf("%s: opencode was started without --standalone", name)
+		}
+	}
+}

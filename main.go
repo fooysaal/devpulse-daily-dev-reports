@@ -29,6 +29,7 @@ type Config struct {
 	Machine   string `json:"machine,omitempty"`
 	DevListen string `json:"dev_listen,omitempty"`
 
+	TeamName          string            `json:"team_name,omitempty"`
 	Managers          map[string]string `json:"managers,omitempty"`
 	Tokens            map[string]string `json:"tokens,omitempty"`
 	Listen            string            `json:"listen,omitempty"`
@@ -80,6 +81,7 @@ type Report struct {
 
 const (
 	commandTimeout    = 60 * time.Second
+	outputGrace       = 2 * time.Second
 	configLockTimeout = 5 * time.Second
 )
 
@@ -110,7 +112,7 @@ func main() {
 	}
 
 	config, err := loadConfig(*configPath)
-	if (command == "setup" || command == "show") && errors.Is(err, fs.ErrNotExist) {
+	if (command == "setup" || command == "show" || command == "uninstall") && errors.Is(err, fs.ErrNotExist) {
 		err = nil
 	}
 	if err != nil {
@@ -130,6 +132,10 @@ func main() {
 		}
 		joinRequested := *server != "" || *token != ""
 		if err := setup(config, *configPath, joinRequested); err != nil {
+			fail(err)
+		}
+	case "uninstall":
+		if err := uninstall(config, *configPath); err != nil {
 			fail(err)
 		}
 	case "show":
@@ -157,13 +163,14 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: devpulse <command> [-config file]
 
-  setup    create the team dashboard, or join one with -name -token -server
-  show     preview today's report, sends nothing
-  send     sync your reports to the team dashboard now
-  dev      run your personal dashboard and automatic sync [-addr 127.0.0.1:7778]
-  tray     show the system tray icon (Linux, Windows)
-  serve    run the team dashboard [-addr :7777] [-data dir]
-  version  print the version`)
+  setup      create the team dashboard, or join one with -name -token -server
+  show       preview today's report, sends nothing
+  send       sync your reports to the team dashboard now
+  dev        run your personal dashboard and automatic sync [-addr 127.0.0.1:7778]
+  tray       show the system tray icon (Linux, Windows)
+  serve      run the team dashboard [-addr :7777] [-data dir]
+  uninstall  remove devpulse from this computer
+  version    print the version`)
 	os.Exit(2)
 }
 
@@ -314,11 +321,27 @@ func collectDay(config Config, day period, now time.Time) Report {
 }
 
 func run(dir string, name string, args ...string) (string, error) {
+	return runWithEnv(dir, nil, name, args...)
+}
+
+// runInRepo stops a repo's own config from starting programs, because an unpacked download can contain a .git folder someone else wrote.
+func runInRepo(repo string, args ...string) (string, error) {
+	noFetching := []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none"}
+	return runWithEnv(repo, noFetching, "git", append([]string{"-c", "log.showSignature=false"}, args...)...)
+}
+
+func runWithEnv(dir string, env []string, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), env...)
+	cmd.WaitDelay = outputGrace
 	out, err := cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The command itself succeeded; only a child it left behind still holds the output open.
+		err = nil
+	}
 	return string(out), err
 }
 
@@ -355,12 +378,12 @@ func expandHome(path string) string {
 }
 
 func countCommits(repo string, day period) int {
-	email, err := run(repo, "git", "config", "user.email")
+	email, err := runInRepo(repo, "config", "user.email")
 	email = strings.TrimSpace(email)
 	if err != nil || email == "" {
 		return 0
 	}
-	out, err := run(repo, "git", "log", "--exclude=refs/stash", "--all", "--fixed-strings",
+	out, err := runInRepo(repo, "log", "--exclude=refs/stash", "--all", "--fixed-strings",
 		"--author=<"+email+">", "--since="+day.start.Format(time.RFC3339), "--until="+day.end.Add(-time.Second).Format(time.RFC3339), "--format=%H")
 	if err != nil {
 		return 0
@@ -369,13 +392,13 @@ func countCommits(repo string, day period) int {
 }
 
 func countPushes(repo string, day period) int {
-	refs, err := run(repo, "git", "for-each-ref", "--format=%(refname)", "refs/remotes")
+	refs, err := runInRepo(repo, "for-each-ref", "--format=%(refname)", "refs/remotes")
 	if err != nil {
 		return 0
 	}
 	pushes := 0
 	for _, ref := range strings.Fields(refs) {
-		out, err := run(repo, "git", "log", "--walk-reflogs", "--date=unix", "--format=%gd %gs", ref, "--")
+		out, err := runInRepo(repo, "log", "--walk-reflogs", "--date=unix", "--format=%gd %gs", ref, "--")
 		if err != nil {
 			continue
 		}
