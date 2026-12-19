@@ -55,9 +55,7 @@ func ask(question, fallback string) string {
 }
 
 func setup(config Config, configPath string, joinRequested bool) error {
-	isManager := len(config.Managers)+len(config.Tokens) > 0 || config.DashboardUser != "" || config.Listen != ""
-	isDev := config.Server != "" && config.Token != ""
-	if !joinRequested && isDev && !isManager {
+	if !joinRequested && config.sendsReports() && !config.hostsTeam() {
 		fmt.Println("This computer already sends reports to", config.Server)
 		answer := ask("Create a separate team dashboard on this computer too? y/n", "n")
 		joinRequested = !strings.HasPrefix(strings.ToLower(answer), "y")
@@ -97,7 +95,7 @@ func setupManager(config Config, configPath string) error {
 
 	fmt.Println("\nStarting the dashboard...")
 	host, port := listenHost(config.Listen), listenPort(config.Listen)
-	local := "http://" + net.JoinHostPort(firstNonEmpty(host, "localhost"), port)
+	local := config.teamURL()
 	if err := startInBackground("devpulse-serve", "serve", configPath, local); err != nil {
 		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse serve", err)
 	}
@@ -108,6 +106,7 @@ func setupManager(config Config, configPath string) error {
 		fmt.Printf("If other computers can't open it, allow TCP port %s in this computer's firewall.\n", port)
 	}
 	fmt.Printf("Log in as %s, then add your team on the Team page.\n", name)
+	startTrayIcon(configPath)
 	openBrowser(local)
 	return nil
 }
@@ -143,7 +142,7 @@ func askLogin(config *Config) (string, error) {
 }
 
 func setupDev(config Config, configPath string) error {
-	if config.Server == "" || config.Token == "" {
+	if !config.sendsReports() {
 		return errors.New("the setup command is incomplete; copy the whole command from your manager")
 	}
 	config.Name = firstNonEmpty(config.Name, gitUserName(), currentUserName())
@@ -177,11 +176,12 @@ func setupDev(config Config, configPath string) error {
 		fmt.Println("It's saved and will be sent automatically once the team dashboard can be reached.")
 	}
 
-	local := "http://localhost:" + listenPort(config.DevListen)
+	local := config.devURL()
 	if err := startInBackground("devpulse-dev", "dev", configPath, local); err != nil {
 		return fmt.Errorf("%w\nStart it yourself to see what's wrong: devpulse dev", err)
 	}
 	fmt.Printf("\nYou're all set. Your dashboard: %s\nIt syncs every %d minutes while this computer is on.\n", local, int(syncInterval.Minutes()))
+	startTrayIcon(configPath)
 	openBrowser(local)
 	return nil
 }
@@ -229,12 +229,32 @@ func startInBackground(jobName, command, configPath, address string) error {
 	return nil
 }
 
+func startTrayIcon(configPath string) {
+	if !hasDesktop() || runtime.GOOS == "darwin" {
+		return
+	}
+	absoluteConfig, err := filepath.Abs(configPath)
+	if err == nil {
+		err = installBackgroundJob("devpulse-tray", "tray", absoluteConfig)
+	}
+	if err != nil {
+		fmt.Println("The tray icon couldn't be started, but everything else works:", err)
+		return
+	}
+	fmt.Println("The devpulse icon is in your system tray.")
+}
+
+func hasDesktop() bool {
+	return runtime.GOOS != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+}
+
 func openBrowser(address string) {
+	if !hasDesktop() {
+		return
+	}
 	switch runtime.GOOS {
 	case "linux":
-		if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
-			exec.Command("xdg-open", address).Start()
-		}
+		exec.Command("xdg-open", address).Start()
 	case "darwin":
 		exec.Command("open", address).Start()
 	case "windows":
@@ -438,9 +458,14 @@ func installSystemdService(name, exe, command, configPath string) error {
 		removeOldDailyTimer(unitDir)
 	}
 
+	dependencies, restart, startWith := "", "always", "default.target"
+	if command == "tray" {
+		// The icon lives and dies with the desktop session, and Quit in its menu must not bring it back.
+		dependencies, restart, startWith = "PartOf=graphical-session.target\nAfter=graphical-session.target\n", "on-failure", "graphical-session.target"
+	}
 	// Services start with a minimal PATH; keep the user's so opencode, git and gh are found.
-	service := fmt.Sprintf("[Unit]\nDescription=%s\n\n[Service]\nEnvironment=%s\nExecStart=%s %s -config %s\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-		name, systemdQuote("PATH="+os.Getenv("PATH")), systemdQuote(exe), command, systemdQuote(configPath))
+	service := fmt.Sprintf("[Unit]\nDescription=%s\n%s\n[Service]\nEnvironment=%s\nExecStart=%s %s -config %s\nRestart=%s\nRestartSec=5\n\n[Install]\nWantedBy=%s\n",
+		name, dependencies, systemdQuote("PATH="+os.Getenv("PATH")), systemdQuote(exe), command, systemdQuote(configPath), restart, startWith)
 	unit := name + ".service"
 	if err := os.WriteFile(filepath.Join(unitDir, unit), []byte(service), 0o644); err != nil {
 		return err
@@ -449,6 +474,9 @@ func installSystemdService(name, exe, command, configPath string) error {
 		if err := runCommand("systemctl", append([]string{"--user"}, step...)...); err != nil {
 			return err
 		}
+	}
+	if command == "tray" {
+		return nil
 	}
 	if err := runCommand("loginctl", "enable-linger"); err != nil {
 		fmt.Println("  Note: it stops when you log out. To keep it running, ask an admin to run: sudo loginctl enable-linger", currentUserName())

@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-go build -o devpulse .        # Go 1.25+, stdlib only (no dependencies)
+go build -o devpulse .        # Go 1.25+; the only dependency is fyne.io/systray
 go vet ./... && go test ./... # what CI runs before a release
 go test -run TestClaudeCode . # single test
 go run . show                 # preview today's report locally, sends nothing
@@ -22,6 +22,7 @@ Single `package main`, one binary for every role; the config file decides whethe
 - `agents.go`: one collector per coding agent (OpenCode, Claude Code, Codex, Gemini CLI). Each returns `nil` when the agent isn't installed (used by `setup` to list detected agents) and `*AgentStats` otherwise. Claude Code, Codex and Gemini are parsed from their on-disk session logs (internal formats that can change between agent versions); OpenCode shells out to `opencode stats`, falling back to `opencode api get`. Only counts leave the machine, never prompt text. Token semantics: "in" = input + cache writes, cache reads reported separately.
 - `serve.go`: team dashboard. `POST /report` authenticates by bearer token and **names the report after the token's owner**, ignoring the name in the body. Managers log in with a form; sessions live in memory and passwords are PBKDF2 hashes in `managers`. The config file is the source of truth: it is read per request, and changed only through `updateConfig`, which locks and re-reads it because setup, `dev` and `serve` are separate processes that can share the file. PR counts are fetched server-side via the GitHub search API when `github_token` is set. Reports are stored as `<data_dir>/<date>/<name>@<machine>.json` (same-day resend overwrites; older clients send no machine) and `loadReports` merges a dev's computers into one.
 - `dev.go`: a dev's personal dashboard on `127.0.0.1:7778` and the sync loop. `syncReports()` is the only sending path (timer, button, `send`, setup): it finishes the previous day (collectors take a `period`, so late work lands on the right day), re-collects today, keeps the note, and sends every stored report without a `synced_at`.
+- `tray.go`: system tray icon, a separate process that only talks to the local dashboards over HTTP (`/status`, `/sync`, `/health`). Linux and Windows only: on macOS the library needs cgo, which the cross-build doesn't have, so `tray_other.go` stubs it out. It must exit 0 on Quit, or systemd restarts it.
 - `pages.html`: all page templates, embedded.
 - `setup.go`: manager setup asks only for a login; dev setup (`-token` and `-server`) asks nothing. `installBackgroundJob` installs always-running jobs: systemd user units (Linux), launchd agents (macOS), hidden Startup-folder scripts (Windows). The flags and asset names appear in commands already sent to devs, so keep them stable.
 

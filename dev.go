@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -119,6 +120,7 @@ func (d *devDashboard) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", answerHealth(d.configPath))
 	mux.HandleFunc("GET /{$}", d.showPage)
+	mux.HandleFunc("GET /status", d.showStatus)
 	mux.HandleFunc("POST /sync", func(w http.ResponseWriter, r *http.Request) {
 		d.sync()
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -241,6 +243,21 @@ func (d *devDashboard) saveGitHub(w http.ResponseWriter, r *http.Request) {
 	}
 	d.sync()
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+type syncState struct {
+	Text string `json:"text"`
+	OK   bool   `json:"ok"`
+}
+
+func (d *devDashboard) showStatus(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	today, _ := readReport(myReportPath(d.dataDir, now.Format(time.DateOnly)))
+	_, lastError := d.status()
+	var state syncState
+	state.Text, state.OK = syncStatus(today.SyncedAt, lastError, now)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(state)
 }
 
 type historyBar struct {

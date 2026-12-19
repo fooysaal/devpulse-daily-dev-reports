@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -35,6 +36,23 @@ type Config struct {
 	GitHubToken       string            `json:"github_token,omitempty"`
 	DashboardUser     string            `json:"dashboard_user,omitempty"`
 	DashboardPassword string            `json:"dashboard_password,omitempty"`
+}
+
+func (c Config) hostsTeam() bool {
+	return len(c.Managers)+len(c.Tokens) > 0 || c.DashboardUser != "" || c.Listen != ""
+}
+
+func (c Config) sendsReports() bool {
+	return c.Server != "" && c.Token != ""
+}
+
+func (c Config) teamURL() string {
+	listen := firstNonEmpty(c.Listen, defaultListen)
+	return "http://" + net.JoinHostPort(firstNonEmpty(listenHost(listen), "localhost"), listenPort(listen))
+}
+
+func (c Config) devURL() string {
+	return "http://localhost:" + listenPort(firstNonEmpty(c.DevListen, devAddress))
 }
 
 type RepoStats struct {
@@ -123,6 +141,10 @@ func main() {
 			fail(err)
 		}
 		fmt.Println("sent to", config.Server)
+	case "tray":
+		if err := runTray(config); err != nil {
+			fail(err)
+		}
 	case "dev":
 		fail(serveDev(*configPath, firstNonEmpty(*addr, config.DevListen, devAddress), expandHome(firstNonEmpty(*dataDir, defaultDataDir("my-reports")))))
 	case "serve":
@@ -139,6 +161,7 @@ func usage() {
   show     preview today's report, sends nothing
   send     sync your reports to the team dashboard now
   dev      run your personal dashboard and automatic sync [-addr 127.0.0.1:7778]
+  tray     show the system tray icon (Linux, Windows)
   serve    run the team dashboard [-addr :7777] [-data dir]
   version  print the version`)
 	os.Exit(2)

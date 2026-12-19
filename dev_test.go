@@ -71,6 +71,13 @@ func TestDevDashboard(t *testing.T) {
 		t.Errorf("the manager got %+v", reports)
 	}
 
+	response, err = http.Get(server.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body = readResponse(t, response)
+	expectText(t, body, `{"text":"Synced just now","ok":true}`)
+
 	for header, value := range map[string]string{"Host": "evil.example", "Origin": "http://evil.example"} {
 		request, _ := http.NewRequest(http.MethodPost, server.URL+"/sync", strings.NewReader(""))
 		if header == "Host" {

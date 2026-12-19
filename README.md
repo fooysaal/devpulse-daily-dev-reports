@@ -35,6 +35,8 @@ Nothing else needs to be installed. The installer downloads the program for your
 
 Reports sync every 30 minutes while the dev's computer is on, and just before midnight. Work done after the last sync is added to the right day the next time the computer is on. If the team dashboard can't be reached, reports are kept and sent later.
 
+On Linux and Windows, a tray icon shows the sync status and has **Open my dashboard** and **Sync now**. On the manager's computer it opens the team dashboard. **Quit** only hides the icon until the next login; syncing carries on. GNOME needs the AppIndicator extension, which Ubuntu includes.
+
 The server names each report after the token that sent it, so one dev can't post as another. Removing a dev stops their reports at once; past reports stay.
 
 **Two computers?** A dev can run the same command on each one. The manager sees one card with both combined. Commits in a repo that is on both computers are counted once, by taking the larger number.
@@ -50,6 +52,7 @@ devpulse setup    create the team dashboard, or join one with -name -token -serv
 devpulse show     preview today's report, sends nothing
 devpulse send     sync your reports now
 devpulse dev      run your personal dashboard and automatic sync
+devpulse tray     show the system tray icon (Linux, Windows)
 devpulse serve    run the team dashboard
 devpulse version  print the version
 ```
@@ -77,7 +80,7 @@ In the report, "in" means fresh input (input plus cache writes), and cache reads
 
 ## How it runs
 
-`devpulse serve` and `devpulse dev` run in the background: systemd user services on Linux, launchd agents on macOS, hidden Startup scripts on Windows. One computer can run both. The job records your PATH so it can find opencode and git; run setup again if that changes.
+`devpulse serve` and `devpulse dev` run in the background: systemd user services on Linux, launchd agents on macOS, hidden Startup scripts on Windows. One computer can run both. `devpulse tray` is started the same way with your desktop. The job records your PATH so it can find opencode and git; run setup again if that changes.
 
 Team reports are stored as `<data_dir>/<date>/<name>.json`, and a dev's own copies in `~/.local/share/devpulse/my-reports`.
 
