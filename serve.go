@@ -95,6 +95,7 @@ func serve(configPath, addr, dataDir string) error {
 		}
 	}
 	dashboard := newTeamDashboard(configPath, dataDir)
+	go updates.checkForever()
 	log.Printf("devpulse %s serving on %s, reports in %s", version, addr, dataDir)
 	server := newServer(dashboard.handler())
 	server.Addr = addr
@@ -136,6 +137,7 @@ func (t *teamDashboard) handler() http.Handler {
 	mux.HandleFunc("POST /login", t.logIn)
 	mux.HandleFunc("POST /logout", t.logOut)
 	mux.HandleFunc("GET /{$}", t.managersOnly(t.showOverview))
+	mux.HandleFunc("GET /performers", t.managersOnly(t.showPerformers))
 	mux.HandleFunc("GET /team", t.managersOnly(t.showTeam))
 	mux.HandleFunc("POST /team/devs", t.managersOnly(t.addDev))
 	mux.HandleFunc("POST /team/devs/remove", t.managersOnly(t.removeDev))
@@ -147,6 +149,7 @@ func (t *teamDashboard) handler() http.Handler {
 	mux.HandleFunc("POST /settings/github", t.managersOnly(t.saveGitHubToken))
 	mux.HandleFunc("POST /settings/reclaim", t.managersOnly(t.reclaimSpace))
 	mux.HandleFunc("GET /help", t.managersOnly(t.showHelp))
+	mux.HandleFunc("POST /update", t.managersOnly(t.installUpdate))
 	return protect(mux)
 }
 
@@ -346,10 +349,11 @@ type navBar struct {
 	Page     string
 	Title    string
 	Username string
+	Update   updateNotice
 }
 
 func teamNav(page string, config Config, manager string) navBar {
-	return navBar{Page: page, Title: firstNonEmpty(config.TeamName, "devpulse"), Username: manager}
+	return navBar{Page: page, Title: firstNonEmpty(config.TeamName, "devpulse"), Username: manager, Update: newUpdateNotice()}
 }
 
 type overviewPage struct {
@@ -490,6 +494,7 @@ type devAccess struct {
 	Unix      setupCommand
 	Windows   setupCommand
 	Uninstall setupCommand
+	Version   string
 	Open      bool
 }
 
@@ -503,11 +508,16 @@ type teamPage struct {
 	Error       string
 }
 
-func (t *teamDashboard) showTeam(w http.ResponseWriter, r *http.Request, config Config, manager string) {
-	renderTeam(w, r, config, manager, "")
+func (t *teamDashboard) installUpdate(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
+	log.Printf("%s starts an update", manager)
+	installUpdateFromPage("serve")(w, r)
 }
 
-func renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, problem string) {
+func (t *teamDashboard) showTeam(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	t.renderTeam(w, r, config, manager, "")
+}
+
+func (t *teamDashboard) renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, problem string) {
 	data := teamPage{
 		Nav:         teamNav("team", config, manager),
 		Manager:     manager,
@@ -517,6 +527,7 @@ func renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, 
 		Error:       problem,
 	}
 	server := serverAddress(r)
+	versions := devVersions(t.dataDir)
 	for _, name := range sortedKeys(config.Tokens) {
 		unix, windows := devCommands(name, config.Tokens[name], server)
 		data.Devs = append(data.Devs, devAccess{
@@ -524,6 +535,7 @@ func renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, 
 			Unix:      setupCommand{Label: "Linux or macOS (Terminal)", Command: unix},
 			Windows:   setupCommand{Label: "Windows (PowerShell)", Command: windows},
 			Uninstall: setupCommand{Label: "Uninstall token", Command: uninstallToken(config.Tokens[name])},
+			Version:   describeVersions(versions[name]),
 			Open:      name == r.URL.Query().Get("added"),
 		})
 	}
@@ -536,7 +548,7 @@ func renderTeam(w http.ResponseWriter, r *http.Request, config Config, manager, 
 func (t *teamDashboard) changeTeam(w http.ResponseWriter, r *http.Request, manager, next string, change func(*Config) error) {
 	if err := updateConfig(t.configPath, change); err != nil {
 		config, _ := loadConfig(t.configPath)
-		renderTeam(w, r, config, manager, err.Error())
+		t.renderTeam(w, r, config, manager, err.Error())
 		return
 	}
 	http.Redirect(w, r, next, http.StatusSeeOther)
@@ -641,6 +653,7 @@ func (t *teamDashboard) keepLoggedIn(r *http.Request, passwordHash string) {
 
 type helpPage struct {
 	Nav            navBar
+	Version        string
 	UpdateUnix     setupCommand
 	UpdateWindows  setupCommand
 	SyncMinutes    int
@@ -656,10 +669,19 @@ func (t *teamDashboard) showHelp(w http.ResponseWriter, r *http.Request, config 
 func newHelpPage(nav navBar) helpPage {
 	return helpPage{
 		Nav:           nav,
-		UpdateUnix:    setupCommand{Label: "Linux or macOS (Terminal)", Command: "curl -fsSL " + installScriptURL + " | sh"},
-		UpdateWindows: setupCommand{Label: "Windows (PowerShell)", Command: "irm " + installPowerShellURL + " | iex"},
+		Version:       version,
+		UpdateUnix:    unixInstall(),
+		UpdateWindows: windowsInstall(),
 		SyncMinutes:   int(syncInterval.Minutes()),
 	}
+}
+
+func unixInstall() setupCommand {
+	return setupCommand{Label: "Linux or macOS (Terminal)", Command: "curl -fsSL " + installScriptURL + " | sh"}
+}
+
+func windowsInstall() setupCommand {
+	return setupCommand{Label: "Windows (PowerShell)", Command: "irm " + installPowerShellURL + " | iex"}
 }
 
 func (t *teamDashboard) addDev(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
@@ -815,6 +837,7 @@ func (t *teamDashboard) receiveReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	report.Name = name
+	report.Version = report.Version[:min(len(report.Version), maxNameChars)]
 	report.PRs = countPRs(config.GitHubToken, report.GitHub, report.Since)
 	path := filepath.Join(t.dataDir, report.Date, reportFileName(name))
 	if report.Machine != "" {

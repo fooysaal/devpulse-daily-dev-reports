@@ -45,7 +45,7 @@ The server names each report after the token that sent it, so one dev can't post
 
 **Forgot the password?** Run `devpulse setup` on the manager's computer, enter the same login name and choose a new one.
 
-**Updating?** Run the same install or setup command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+**Updating?** When a new version is out, both dashboards show it at the top. On Linux, press **Update now** or run `devpulse update`. On Windows and macOS, or with v0.1.0-rc5 and older, run the install command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 **Tried an older version before?** Devs run the full command from the manager's **Team** page. It replaces the old settings, so there is nothing to remove first. If that computer also has an old team dashboard, setup asks whether to keep it.
 
@@ -67,13 +67,14 @@ You rarely need these: setup starts everything in the background. Both dashboard
 
 | Command | Useful for | What it does |
 |---|---|---|
-| `devpulse setup` | manager | create the team dashboard, update it, or reset your password |
+| `devpulse setup` | manager | create the team dashboard, or reset your password |
 | `devpulse setup -name … -token … -server …` | dev | join a team; the Team page gives you the full command |
 | `devpulse serve` | manager | run the team dashboard in the terminal |
 | `devpulse show` | dev | preview today's report without sending it |
 | `devpulse send` | dev | sync now |
 | `devpulse dev` | dev | run your dashboard and automatic sync in the terminal |
 | `devpulse tray` | both | show the tray icon (Linux, Windows) |
+| `devpulse update` | both | install the newest version (Linux; shows the command elsewhere) |
 | `devpulse uninstall` | both | remove devpulse from this computer; devs need a token from their manager |
 | `devpulse version` | both | show the installed version |
 
@@ -98,11 +99,17 @@ In the report, "in" means fresh input (input plus cache writes), and cache reads
 | Pushes | `update by push` entries in the remote-tracking reflogs for the day. Only pushes made from that machine are counted. |
 | PRs | Counted on the server through the GitHub search API. Needs a GitHub token in the team dashboard's Settings and a GitHub username in the dev's settings, filled in automatically when the `gh` tool is logged in; shown as `n/a` otherwise. |
 
+## Streaks and ranking
+
+A day is active when it has a commit, a push or a prompt. A streak counts active days, and up to 2 days off in a row don't end it. Changes compare the last 7 or 30 days with the same number of days before. Managers rank devs by one measure at a time on the **Performers** page. Tokens and cost are never ranked, because using more isn't better work. The counts come from each dev's own computer, so treat them as a hint, not proof.
+
 ## How it runs
 
 `devpulse serve` and `devpulse dev` run in the background: systemd user services on Linux, launchd agents on macOS, hidden Startup scripts on Windows. One computer can run both. `devpulse tray` is started the same way with your desktop. The job records your PATH so it can find opencode and git; run setup again if that changes.
 
 Team reports are stored as `<data_dir>/<date>/<name>@<computer>.json`, and a dev's own copies in `~/.local/share/devpulse/my-reports`.
+
+Both dashboards ask GitHub's public release list for a new version when they start and once a day. Nothing about you or your team is sent. An update is installed only when you ask for it. It is downloaded from this repo's releases over https and checked against the release's checksums, and the old version stays if anything fails.
 
 ## Config reference
 
@@ -123,6 +130,7 @@ Setup and the dashboards write this file for you, with owner-only permissions be
   "tokens": { "Dev 1": "token-1", "Dev 2": "token-2" },
   "listen": ":7777",
   "data_dir": "~/.local/share/devpulse/reports",
+  "reclaimed_until": "last day deleted with Reclaim space, set by the dashboard",
   "github_token": "optional read-only token for PR counts"
 }
 ```

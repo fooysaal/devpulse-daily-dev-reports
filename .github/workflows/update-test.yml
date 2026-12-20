@@ -1,0 +1,25 @@
+name: update-test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [update.go, setup.go, update_system_test.go, .github/workflows/update-test.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: go test -tags systemtest -run TestUpdateOnThisSystem -v -timeout 10m .

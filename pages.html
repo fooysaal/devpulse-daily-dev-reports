@@ -45,7 +45,7 @@
   ul { margin: .5rem 0; padding-left: 1.1rem; }
   .note { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--accent); padding-left: .75rem; margin: .75rem 0; }
   label { display: block; margin-bottom: .25rem; }
-  input, textarea, button { font: inherit; color: inherit; border-radius: 7px; border: 1px solid var(--line); background: var(--page); padding: .5rem .75rem; max-width: 100%; }
+  input, textarea, select, button { font: inherit; color: inherit; border-radius: 7px; border: 1px solid var(--line); background: var(--page); padding: .5rem .75rem; max-width: 100%; }
   input:not([type=date]), textarea { width: 100%; }
   textarea { resize: vertical; }
   button, .button { cursor: pointer; background: var(--surface); white-space: nowrap; }
@@ -76,21 +76,54 @@
   .commands td:first-child { white-space: nowrap; }
   .howto details { border-top: 1px solid var(--line); padding: .6rem 0; }
   .howto details p { margin: .5rem 0; }
+  .update { width: calc(100% - 2rem); max-width: 1048px; margin: 0 auto 1rem; background: var(--surface); border: 1px solid var(--accent); border-radius: 10px; padding: .75rem 1.25rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
+  .update p { margin: 0; }
+  .update a { color: var(--accent); }
+  .update code { overflow-wrap: anywhere; user-select: all; font-size: .8rem; }
+  .filters { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+  .tiles b.names { font-size: 1.25rem; overflow-wrap: anywhere; }
+  .ranking td { white-space: nowrap; }
+  .ranking th.name, .ranking td.name, .ranking td.none { text-align: left; white-space: normal; }
+  .ranking td.name { overflow-wrap: anywhere; min-width: 8rem; }
 </style>
 </head>
 <body>{{end}}
 
 {{define "nav"}}<header class="bar">
   <strong>{{.Title}}</strong>
-  <nav>{{template "link" (link "/" "Overview" (eq .Page "overview"))}}{{template "link" (link "/team" "Team" (eq .Page "team"))}}{{template "link" (link "/settings" "Settings" (eq .Page "settings"))}}{{template "link" (link "/help" "Help" (eq .Page "help"))}}</nav>
+  <nav>{{template "link" (link "/" "Overview" (eq .Page "overview"))}}{{template "link" (link "/performers" "Performers" (eq .Page "performers"))}}{{template "link" (link "/team" "Team" (eq .Page "team"))}}{{template "link" (link "/settings" "Settings" (eq .Page "settings"))}}{{template "link" (link "/help" "Help" (eq .Page "help"))}}</nav>
   <form method="post" action="/logout"><button>Log out {{.Username}}</button></form>
-</header>{{end}}
+</header>{{template "update-notice" .Update}}{{end}}
 
 {{define "dev-nav"}}<header class="bar">
   <strong>{{.Title}}</strong>
   <nav>{{template "link" (link "/" "Today" (eq .Page "today"))}}{{template "link" (link "/settings" "Settings" (eq .Page "settings"))}}{{template "link" (link "/help" "Help" (eq .Page "help"))}}</nav>
   <span class="muted">{{.Username}}</span>
-</header>{{end}}
+</header>{{template "update-notice" .Update}}{{end}}
+
+{{define "update-notice"}}{{if .Version}}<aside class="update" aria-label="devpulse update">
+  {{if .NeedsRestart}}<p><strong>devpulse {{.Version}} is installed, but this dashboard still runs the old version.</strong> If you started it in a terminal, stop it and start it again. Otherwise run <code>devpulse update</code> or restart the computer.</p>
+  {{else}}<p><strong>devpulse {{.Version}} is available.</strong> Your settings and reports stay. <a href="{{.NotesURL}}" target="_blank" rel="noopener noreferrer">What's new</a></p>
+  {{if .CanInstall}}<form method="post" action="/update" onsubmit="const button = this.querySelector('button'); button.disabled = true; button.textContent = 'Updating…'"><button class="primary">Update now</button></form>
+  {{else}}<details><summary>How to update</summary><p class="small">Run this on this dashboard's computer and press Enter at any question.</p><code>{{.Install.Command}}</code></details>{{end}}{{end}}
+</aside>{{end}}{{end}}
+
+{{define "updating"}}{{template "head" "Update"}}
+<main class="login">
+  <h1>devpulse</h1>
+  {{if .Error}}<p class="problem" role="alert">{{.Version}} wasn't installed: {{.Error}}</p>
+  <p>Nothing was changed and your current version keeps working. <a href="/">Back to the dashboard</a></p>
+  {{else if .Restarting}}<p role="status">{{.Version}} is installed. devpulse is restarting and this page reloads by itself.{{if .LogInAgain}} Then log in again.{{end}}</p>
+  <p class="muted small">If nothing happens within a minute, <a href="/">open the dashboard again</a>.</p>
+  <script>
+    const reloadWhenBack = async () => {
+      try { if ((await fetch("/health")).ok) return location.replace("/"); } catch {}
+      setTimeout(reloadWhenBack, 1000);
+    };
+    setTimeout(reloadWhenBack, 4000);
+  </script>
+  {{else}}<p role="status">{{.Version}} is installed. This dashboard was started in a terminal, so stop it there and start it again to use the new version. <a href="/">Back to the dashboard</a></p>{{end}}
+</main></body></html>{{end}}
 
 {{define "link"}}<a href="{{.Address}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
 
@@ -152,6 +185,34 @@
   </article>{{end}}</section>{{end}}
 </main></body></html>{{end}}
 
+{{define "performers"}}{{template "head" "Performers"}}
+{{template "nav" .Nav}}
+<main>
+  <div class="title">
+    <h1>Best performers</h1>
+    <form class="filters">
+      <label>Period <select name="days" onchange="this.form.submit()"><option value="7"{{if eq .Days 7}} selected{{end}}>Last 7 days</option><option value="30"{{if eq .Days 30}} selected{{end}}>Last 30 days</option></select></label>
+      <label>Rank by <select name="by" onchange="this.form.submit()">{{range .Measures}}<option value="{{.Key}}"{{if eq .Key $.By.Key}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+      <noscript><button>Show</button></noscript>
+    </form>
+  </div>
+  <p class="muted">These numbers show activity, not quality. Compare people who do similar work.</p>
+  {{if not .Performers}}<section class="panel"><p>Add devs on the <a href="/team">Team</a> page to compare them here.</p></section>{{else}}
+  {{if .Podium}}<section class="tiles">{{range .Podium}}<div class="panel"><span>{{if eq .Place 1}}1st{{else if eq .Place 2}}2nd{{else}}3rd{{end}}</span><b class="names">{{.Names}}</b><span class="small">{{.Result}}</span></div>{{end}}</section>
+  {{else}}<p class="note">{{if eq .By.Key "prs"}}No pull requests were counted in this period. Counting needs a GitHub token in <a href="/settings">Settings</a>.{{else if eq .By.Key "improvement"}}Nobody can be ranked by improvement yet. It needs reports from {{.Days}} days and the {{.Days}} days before, and more activity than before.{{else}}There is nothing to rank in this period yet.{{end}}</p>{{end}}
+  <section class="panel"><div class="scroll"><table class="ranking">
+    <thead><tr><th>Place</th><th class="name">Dev</th><th>Active days</th><th>Commits</th><th>Pushes</th><th>PRs</th><th>Prompts</th><th>Streak</th></tr></thead>
+    <tbody>{{range .Performers}}<tr>{{if .Recent.Reports}}<td>{{if .Place}}{{.Place}}{{else}}–{{end}}</td><td class="name">{{.Name}}</td>
+      <td>{{.Recent.Days}} <span class="muted small">{{.Change .Recent.Days .Before.Days}}</span></td>
+      <td>{{.Recent.Commits}} <span class="muted small">{{.Change .Recent.Commits .Before.Commits}}</span></td>
+      <td>{{.Recent.Pushes}} <span class="muted small">{{.Change .Recent.Pushes .Before.Pushes}}</span></td>
+      <td>{{prs .Recent.PRs}}</td>
+      <td>{{.Recent.Prompts}} <span class="muted small">{{.Change .Recent.Prompts .Before.Prompts}}</span></td>
+      <td>{{.Streak}}</td>{{else}}<td>–</td><td class="name">{{.Name}}</td><td colspan="6" class="none muted">No reports</td>{{end}}</tr>{{end}}</tbody>
+  </table></div>
+  <p class="muted small">The small numbers compare with the {{.Days}} days before.{{if .Incomplete}} They are missing where the earlier reports don't exist.{{end}} A streak counts active days; up to 2 days off in a row don't end it. Days deleted with Reclaim space no longer count, and periods that include them aren't compared.</p></section>{{end}}
+</main></body></html>{{end}}
+
 {{define "command"}}<p class="small">{{.Label}}</p>
 <div class="command"><code>{{.Command}}</code><button type="button" data-copy>Copy</button></div>{{end}}
 
@@ -172,6 +233,7 @@
       <div class="entry-head"><strong>{{.Name}}</strong>
         <form method="post" action="/team/devs/remove" data-confirm="Remove {{.Name}}? Their computer won't be able to send reports any more. Past reports stay."><input type="hidden" name="name" value="{{.Name}}"><button>Remove</button></form>
       </div>
+      {{if .Version}}<p class="muted small">Version: {{.Version}}</p>{{end}}
       <details{{if .Open}} open{{end}}><summary>Setup command</summary>
         <p class="muted small">Only send this to {{.Name}}. It contains their private key.</p>
         {{template "command" .Unix}}
@@ -219,6 +281,17 @@
       <p><button class="primary">Send update</button></p>
     </form>
   </section>
+  {{with .Progress}}<section class="panel">
+    <h2>Your progress</h2>
+    <dl><dt>Streak</dt><dd><strong>{{.Streak}} active {{if eq .Streak 1}}day{{else}}days{{end}}</strong></dd>
+      <dt>Longest streak</dt><dd>{{.LongestStreak}} active {{if eq .LongestStreak 1}}day{{else}}days{{end}}</dd>
+      {{if .BestWeek}}<dt>Best 7 days</dt><dd>{{.BestWeek}} {{if eq .BestWeek 1}}commit{{else}}commits{{end}}, {{.BestWeekDays}}</dd>{{end}}</dl>
+    <div class="scroll"><table>
+      <thead><tr><th></th><th>Last 7 days</th><th>Change</th><th>Last 30 days</th><th>Change</th></tr></thead>
+      <tbody>{{range .Rows}}<tr><td>{{.Label}}</td><td>{{.Week}}</td><td>{{.WeekChange}}</td><td>{{.Month}}</td><td>{{.MonthChange}}</td></tr>{{end}}</tbody>
+    </table></div>
+    <p class="muted small">Change compares with the same number of days before.{{if .MissingWeek}} It appears once you have 14 days of reports.{{else if .MissingMonth}} For 30 days it appears once you have 60 days of reports.{{end}} Up to 2 days off in a row don't end your streak.</p>
+  </section>{{end}}
   <section class="grid">
     <div class="panel"><h2>Today's activity</h2>{{template "activity" .Today}}</div>
     {{range $index, $chart := .Charts}}<div class="panel" style="--series: var({{if $index}}--commits{{else}}--prompts{{end}})">
@@ -309,7 +382,7 @@
     </form>{{end}}
     {{with .Selected}}{{if .Paths}}<form method="post" action="/settings/reclaim" data-confirm="Delete {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}? This can't be undone.">
       <input type="hidden" name="from" value="{{$.Storage.From}}"><input type="hidden" name="to" value="{{$.Storage.To}}">
-      <p><strong>About {{.Size}} can be freed:</strong> {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}. Those days will be empty on the overview. Today's numbers come back with the next sync.</p>
+      <p><strong>About {{.Size}} can be freed:</strong> {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}. Those days will be empty on the overview and no longer count on the Performers page. Today's numbers come back with the next sync.</p>
       <p><button class="primary">Delete these reports</button></p>
     </form>{{else}}<p>There are no reports from {{$.Storage.From}} to {{$.Storage.To}}.</p>{{end}}{{end}}
   </section>{{end}}
@@ -337,7 +410,7 @@
 </main></body></html>{{end}}
 
 {{define "update-howto"}}<details><summary>Update devpulse</summary>
-  <p>Run this on your computer and press Enter at any question. Your settings and reports stay.</p>
+  <p>You have {{.Version}}. devpulse looks for a new version once a day and shows it at the top of each page. You can also run this on your computer and press Enter at any question. Your settings and reports stay.</p>
   {{template "command" .UpdateUnix}}
   {{template "command" .UpdateWindows}}
 </details>{{end}}
@@ -352,6 +425,7 @@
     <details><summary>Fix a dev who shows "No report yet"</summary><p>Ask them to open http://localhost:7778 on their computer (or <strong>Open my dashboard</strong> in the devpulse tray icon, if that port was taken) and press <strong>Sync now</strong>; the page says what's wrong. If it can't reach this dashboard, allow TCP port {{.DashboardsPort}} in this computer's firewall and check that its IP address hasn't changed.</p></details>
     <details><summary>Keep the address from changing</summary><p>Reserve this computer's IP address in your router. If it changes, devs need a new command from the Team page. Their unsent reports are kept until then.</p></details>
     <details><summary>Reset a forgotten password</summary><p>Run <code>devpulse setup</code> on this dashboard's computer, enter the same login name and choose a new password. For another manager, you can also remove and add them again on the Team page.</p></details>
+    <details><summary>Compare devs</summary><p>Open <a href="/performers">Performers</a>, then choose a period and what to rank by. The counts come from each dev's own computer and show activity, not quality, so use them to start a conversation rather than to judge someone.</p></details>
     <details><summary>Free up space</summary><p>In <a href="/settings#storage">Settings</a>, choose a first and last day under <strong>Reclaim space</strong>. You see how much the reports of those days use before you delete anything. Deleted reports can't be brought back.</p></details>
     <details><summary>Let a dev uninstall devpulse</summary><p>Open <a href="/team">Team</a>, expand <strong>Uninstall token</strong> under their name and send them the token. They run <code>devpulse uninstall</code> and enter it. Press <strong>Remove</strong> afterwards. A dev you have already removed doesn't need a token while this dashboard is running.</p></details>
     <details><summary>Uninstall this dashboard</summary><p>First give every dev their uninstall token, because you can't look it up here afterwards. Then run <code>devpulse uninstall</code> on this dashboard's computer. It asks before deleting settings and reports; keep them if you may come back.</p></details>
@@ -365,6 +439,7 @@
       <tr><td><code>devpulse setup</code></td><td>Set up the dashboard again, or reset your password</td></tr>
       <tr><td><code>devpulse serve</code></td><td>Run the dashboard in this terminal, to see why it won't start</td></tr>
       <tr><td><code>devpulse tray</code></td><td>Show the tray icon again after Quit, while the terminal stays open (Linux, Windows)</td></tr>
+      <tr><td><code>devpulse update</code></td><td>Install the newest version</td></tr>
       <tr><td><code>devpulse uninstall</code></td><td>Remove devpulse from this computer</td></tr>
       <tr><td><code>devpulse version</code></td><td>Show the installed version</td></tr>
     </tbody></table></div>
@@ -383,7 +458,8 @@
     <details><summary>Sync your numbers</summary><p>They sync by themselves every {{.SyncMinutes}} minutes. Press <strong>Sync now</strong> to send them right away. If the team dashboard can't be reached, they're kept and sent later.</p></details>
     <details><summary>Fix missing commits</summary><p>Check in <a href="/settings">Settings</a> that your repo is in the list, and add its folder if it isn't. Commits count when their author email matches <code>git config user.email</code> in that repo.</p></details>
     <details><summary>Use a second computer</summary><p>Run the same setup command there. Your manager sees one card with both combined.</p></details>
-    <details><summary>Know what is shared</summary><p>Your manager sees sessions, prompts, tokens, commits, pushes, pull requests, repo names and your note. Your prompts and code never leave this computer.</p></details>
+    <details><summary>Know what is shared</summary><p>Your manager sees sessions, prompts, tokens, commits, pushes, pull requests, repo names and your note. Managers can also compare devs by these numbers. Your prompts and code never leave this computer.</p></details>
+    <details><summary>Keep your streak</summary><p>A day counts when you commit, push or use a coding agent. Up to 2 days off in a row, such as a weekend, don't end your streak. Managers also see your current streak.</p></details>
     <details><summary>Uninstall devpulse</summary><p>Ask your manager for your uninstall token, then run <code>devpulse uninstall</code> in a terminal and enter it. If your manager has already removed you from the team, press Enter instead. It stops the automatic sync and asks whether to delete your settings and saved reports too.</p></details>
     {{template "update-howto" .}}
   </section>
@@ -395,6 +471,7 @@
       <tr><td><code>devpulse send</code></td><td>Sync now</td></tr>
       <tr><td><code>devpulse dev</code></td><td>Run this dashboard in the terminal, to see why it won't start</td></tr>
       <tr><td><code>devpulse tray</code></td><td>Show the tray icon again after Quit, while the terminal stays open (Linux, Windows)</td></tr>
+      <tr><td><code>devpulse update</code></td><td>Install the newest version</td></tr>
       <tr><td><code>devpulse uninstall</code></td><td>Remove devpulse from this computer, with a token from your manager</td></tr>
       <tr><td><code>devpulse version</code></td><td>Show the installed version</td></tr>
     </tbody></table></div>

@@ -36,6 +36,7 @@ type Config struct {
 	Tokens            map[string]string `json:"tokens,omitempty"`
 	Listen            string            `json:"listen,omitempty"`
 	DataDir           string            `json:"data_dir,omitempty"`
+	ReclaimedUntil    string            `json:"reclaimed_until,omitempty"`
 	GitHubToken       string            `json:"github_token,omitempty"`
 	DashboardUser     string            `json:"dashboard_user,omitempty"`
 	DashboardPassword string            `json:"dashboard_password,omitempty"`
@@ -55,7 +56,7 @@ func (c Config) reportsToOwnTeam() bool {
 }
 
 func (c *Config) forgetTeam() {
-	c.TeamName, c.Listen, c.DataDir, c.GitHubToken, c.DashboardUser, c.DashboardPassword = "", "", "", "", "", ""
+	c.TeamName, c.Listen, c.DataDir, c.ReclaimedUntil, c.GitHubToken, c.DashboardUser, c.DashboardPassword = "", "", "", "", "", "", ""
 	c.Managers, c.Tokens = nil, nil
 }
 
@@ -89,6 +90,7 @@ type Report struct {
 	Machine  string    `json:"machine,omitempty"`
 	Note     string    `json:"note,omitempty"`
 	SyncedAt time.Time `json:"synced_at,omitzero"`
+	Version  string    `json:"version,omitempty"`
 }
 
 const (
@@ -120,6 +122,12 @@ func main() {
 
 	if command == "version" {
 		fmt.Println("devpulse", version)
+		return
+	}
+	if command == "update" {
+		if err := updateFromTerminal(); err != nil {
+			fail(err)
+		}
 		return
 	}
 
@@ -181,6 +189,7 @@ func usage() {
   dev        run your personal dashboard and automatic sync [-addr 127.0.0.1:7778]
   tray       show the system tray icon (Linux, Windows)
   serve      run the team dashboard [-addr :7777] [-data dir]
+  update     install the newest version
   uninstall  remove devpulse from this computer
   version    print the version`)
 	os.Exit(2)
@@ -326,6 +335,7 @@ func collectDay(config Config, day period, now time.Time) Report {
 		Name:    config.Name,
 		GitHub:  config.GitHub,
 		Machine: config.Machine,
+		Version: version,
 		Date:    day.start.Format(time.DateOnly),
 		Since:   day.start,
 		SentAt:  now,

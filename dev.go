@@ -152,6 +152,7 @@ func serveDev(configPath, addr, dataDir string) error {
 	}
 	dashboard := &devDashboard{configPath: configPath, dataDir: dataDir}
 	go dashboard.syncForever()
+	go updates.checkForever()
 	log.Printf("devpulse %s personal dashboard on http://%s", version, addr)
 	return newServer(dashboard.handler()).Serve(listener)
 }
@@ -169,6 +170,7 @@ func (d *devDashboard) handler() http.Handler {
 	mux.HandleFunc("GET /settings", d.showSettings)
 	mux.HandleFunc("POST /settings", d.saveSettings)
 	mux.HandleFunc("GET /help", d.showHelp)
+	mux.HandleFunc("POST /update", installUpdateFromPage("dev"))
 	return onlyFromThisComputer(protect(mux))
 }
 
@@ -280,7 +282,7 @@ type devSettingsPage struct {
 }
 
 func devNav(page string, config Config) navBar {
-	return navBar{Page: page, Title: "devpulse", Username: config.Name}
+	return navBar{Page: page, Title: "devpulse", Username: config.Name, Update: newUpdateNotice()}
 }
 
 func (d *devDashboard) showSettings(w http.ResponseWriter, r *http.Request) {
@@ -386,6 +388,7 @@ type devPage struct {
 	Today        Report
 	Days         []Report
 	Charts       []historyChart
+	Progress     progressPanel
 	Status       string
 	StatusOK     bool
 	Waiting      int
@@ -409,6 +412,7 @@ func (d *devDashboard) showPage(w http.ResponseWriter, r *http.Request) {
 		Today:        days[len(days)-1],
 		Days:         days,
 		MaxNoteChars: maxNoteChars,
+		Progress:     newProgressPanel(reports, now),
 		Charts: []historyChart{
 			dailyChart("Prompts per day", "prompts", days, Report.TotalPrompts),
 			dailyChart("Commits per day", "commits", days, func(report Report) int { return report.Commits }),

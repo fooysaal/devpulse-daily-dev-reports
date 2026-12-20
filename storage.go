@@ -109,11 +109,26 @@ func (t *teamDashboard) reclaimSpace(w http.ResponseWriter, r *http.Request, con
 	if err == nil {
 		files := teamReportFilesBetween(t.dataDir, from, to)
 		log.Printf("%s deletes %s from %s to %s", manager, files.Count(), from, to)
-		err = files.delete()
+		err = t.rememberReclaimed(files)
+		if err == nil {
+			err = files.delete()
+		}
 	}
 	if err != nil {
 		t.renderSettings(w, r, config, manager, err.Error())
 		return
 	}
 	http.Redirect(w, r, "/settings?reclaimed#storage", http.StatusSeeOther)
+}
+
+// rememberReclaimed keeps the last deleted day, so that the Performers page doesn't mistake deleted days for days without activity.
+func (t *teamDashboard) rememberReclaimed(files storedReportFiles) error {
+	if len(files.Paths) == 0 {
+		return nil
+	}
+	lastDay := dayOfReportFile(files.Paths[len(files.Paths)-1])
+	return updateConfig(t.configPath, func(config *Config) error {
+		config.ReclaimedUntil = max(config.ReclaimedUntil, lastDay)
+		return nil
+	})
 }
