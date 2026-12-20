@@ -129,6 +129,22 @@ type devDashboard struct {
 	lastError   error
 }
 
+// devAddressAtStart moves to a free port when another program took the usual one, so that reports keep syncing.
+func devAddressAtStart(config Config, configPath string) string {
+	address := chooseDevAddress(config.DevListen, configPath)
+	if usual := firstNonEmpty(config.DevListen, devAddress); address != usual {
+		log.Printf("%s is already in use, moving to %s", usual, address)
+		err := updateConfig(configPath, func(current *Config) error {
+			current.DevListen = address
+			return nil
+		})
+		if err != nil {
+			log.Printf("could not save the new address: %v", err)
+		}
+	}
+	return address
+}
+
 func serveDev(configPath, addr, dataDir string) error {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {

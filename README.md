@@ -47,6 +47,10 @@ The server names each report after the token that sent it, so one dev can't post
 
 **Updating?** Run the same install or setup command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
+**Tried an older version before?** Devs run the full command from the manager's **Team** page. It replaces the old settings, so there is nothing to remove first. If that computer also has an old team dashboard, setup asks whether to keep it.
+
+**Port already in use?** Setup asks the manager for another port when 7777 is taken. Devs you already added then need their new command from the **Team** page. A dev's own dashboard moves to the next free port by itself; `devpulse setup` and the tray icon show the address.
+
 **Disk filling up?** Open **Settings** on the team dashboard and choose a first and last day under **Reclaim space**. It shows how much those reports use before you delete anything. Deleted reports can't be brought back.
 
 **Uninstalling?** Run `devpulse uninstall`. It stops the background jobs and removes the program. It asks before deleting settings and saved reports, and keeps them unless you say yes.
@@ -55,7 +59,7 @@ The server names each report after the token that sent it, so one dev can't post
 - **Managers** don't need a token. Before you uninstall the dashboard, give each dev their uninstall token, because you can't look it up afterwards. On a computer that is both, no token is needed and both parts are removed.
 - On Windows, delete `devpulse.exe` yourself at the end; the command prints where it is.
 
-**Devs can't connect?** Allow TCP port 7777 in the manager's firewall (Ubuntu: `sudo ufw allow 7777/tcp`). Reserve the manager's IP address in your router, because devs need a new command if it changes. Unsent reports are kept until then.
+**Devs can't connect?** Allow TCP port 7777, or the port you chose in setup, in the manager's firewall (Ubuntu: `sudo ufw allow 7777/tcp`). Reserve the manager's IP address in your router, because devs need a new command if it changes. Unsent reports are kept until then.
 
 ## Commands
 

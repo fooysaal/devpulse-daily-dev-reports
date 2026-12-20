@@ -14,21 +14,26 @@ import (
 
 const trayRefresh = 15 * time.Second
 
-func runTray(config Config) error {
+func runTray(config Config, configPath string) error {
 	if !config.sendsReports() && !config.hostsTeam() {
 		return errors.New("devpulse isn't set up on this computer yet; run devpulse setup")
 	}
-	systray.Run(func() { showTray(config) }, nil)
+	systray.Run(func() { showTray(config, configPath) }, nil)
 	return nil
 }
 
-func showTray(config Config) {
+func showTray(config Config, configPath string) {
 	systray.SetIcon(trayIcon)
 	systray.SetTooltip("devpulse")
 
 	var refreshers []func()
 	if config.sendsReports() {
-		refreshers = append(refreshers, addDevItems(config.devURL()))
+		refreshers = append(refreshers, addDevItems(func() string {
+			if current, err := loadConfig(configPath); err == nil {
+				return current.devURL()
+			}
+			return config.devURL()
+		}))
 	}
 	if config.hostsTeam() {
 		refreshers = append(refreshers, addTeamItems(config.teamURL()))
@@ -45,15 +50,16 @@ func showTray(config Config) {
 	}()
 }
 
-func addDevItems(address string) (refresh func()) {
+// addDevItems looks the address up each time, because the dev dashboard can move to another port when it starts.
+func addDevItems(address func() string) (refresh func()) {
 	status := addStatusItem()
-	refresh = func() { showState(status, devState(address)) }
-	onClick(systray.AddMenuItem("Open my dashboard", ""), func() { openBrowser(address) })
+	refresh = func() { showState(status, devState(address())) }
+	onClick(systray.AddMenuItem("Open my dashboard", ""), func() { openBrowser(address()) })
 	syncNow := systray.AddMenuItem("Sync now", "")
 	onClick(syncNow, func() {
 		syncNow.Disable()
 		status.SetTitle("Syncing…")
-		if response, err := http.Post(address+"/sync", "application/x-www-form-urlencoded", nil); err == nil {
+		if response, err := http.Post(address()+"/sync", "application/x-www-form-urlencoded", nil); err == nil {
 			response.Body.Close()
 		}
 		refresh()

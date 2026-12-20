@@ -58,17 +58,23 @@ func setup(config Config, configPath string, joinRequested bool) error {
 	if !joinRequested && config.sendsReports() && !config.hostsTeam() {
 		fmt.Println("This computer already sends reports to", config.Server)
 		answer := ask("Create a separate team dashboard on this computer too? y/n", "n")
-		joinRequested = !strings.HasPrefix(strings.ToLower(answer), "y")
+		if !strings.HasPrefix(strings.ToLower(answer), "y") {
+			err := setupDev(config, configPath)
+			if errors.Is(err, errAccessRemoved) {
+				return fmt.Errorf("%w\nThis computer still has the settings from an earlier setup. Your manager's new command replaces them, so there is nothing to remove first", err)
+			}
+			return err
+		}
 	}
 	if joinRequested {
 		if config.hostsTeam() {
-			if err := startTeamDashboard(config, configPath); err != nil {
+			if err := keepOrRemoveTeam(&config, configPath); err != nil {
 				return err
 			}
 		}
 		return setupDev(config, configPath)
 	}
-	if err := setupManager(config, configPath); err != nil || !config.sendsReports() {
+	if err := setupManager(&config, configPath); err != nil || !config.sendsReports() {
 		return err
 	}
 	fmt.Println()
@@ -76,6 +82,37 @@ func setup(config Config, configPath string, joinRequested bool) error {
 	if errors.Is(err, errAccessRemoved) {
 		fmt.Println("This computer was removed from the team as a dev, so it no longer sends reports.")
 		return startDevDashboard(config, configPath)
+	}
+	return err
+}
+
+func keepOrRemoveTeam(config *Config, configPath string) error {
+	if !config.reportsToOwnTeam() {
+		fmt.Printf("This computer already has its own team dashboard, with %s.\n", countOf(len(config.Tokens), "dev", "devs"))
+		fmt.Println("Removing it deletes its logins and dev list. Saved reports stay.")
+		if strings.HasPrefix(strings.ToLower(ask("Keep that dashboard? y/n", "y")), "n") {
+			return removeTeam(config, configPath)
+		}
+	}
+	if err := startTeamDashboard(*config, configPath); err != nil {
+		fmt.Println("The team dashboard on this computer isn't running:", err)
+		fmt.Print("Your own reports don't need it, so setup continues.\n\n")
+	}
+	return nil
+}
+
+func removeTeam(config *Config, configPath string) error {
+	if err := removeBackgroundJob("devpulse-serve", "serve"); err != nil {
+		return err
+	}
+	reports := expandHome(firstNonEmpty(config.DataDir, defaultDataDir("reports")))
+	config.forgetTeam()
+	err := updateConfig(configPath, func(current *Config) error {
+		current.forgetTeam()
+		return nil
+	})
+	if err == nil {
+		fmt.Printf("Removed the team dashboard. Reports it received are still in %s.\n\n", reports)
 	}
 	return err
 }
@@ -94,15 +131,26 @@ func startDevDashboard(config Config, configPath string) error {
 	return nil
 }
 
-func setupManager(config Config, configPath string) error {
-	fmt.Printf("devpulse %s: let's create your team dashboard.\n", version)
+func setupManager(config *Config, configPath string) error {
+	if config.hostsTeam() {
+		fmt.Printf("devpulse %s: updating the team dashboard on this computer.\n", version)
+	} else {
+		fmt.Printf("devpulse %s: let's create your team dashboard.\n", version)
+	}
+	fmt.Println("Joining a team as a dev instead? Press Ctrl+C and run the command your manager sent you.")
 	fmt.Println("Choose the login you'll use to open it.")
-	if err := hashOldLogin(&config); err != nil {
+	if err := hashOldLogin(config); err != nil {
 		return err
 	}
-	name, err := askLogin(&config)
+	name, err := askLogin(config)
 	if err != nil {
 		return err
+	}
+	if config.Listen, err = chooseTeamAddress(*config, configPath); err != nil {
+		return err
+	}
+	if config.reportsToOwnTeam() {
+		config.Server = config.teamURL()
 	}
 	err = updateConfig(configPath, func(current *Config) error {
 		if err := hashOldLogin(current); err != nil {
@@ -112,9 +160,8 @@ func setupManager(config Config, configPath string) error {
 			current.Managers = map[string]string{}
 		}
 		current.Managers[name] = config.Managers[name]
-		current.Listen = firstNonEmpty(current.Listen, defaultListen)
+		current.Listen, current.Server = config.Listen, config.Server
 		current.DataDir = firstNonEmpty(current.DataDir, defaultDataDir("reports"))
-		config = *current
 		return nil
 	})
 	if err != nil {
@@ -124,7 +171,7 @@ func setupManager(config Config, configPath string) error {
 	fmt.Println("\nStarting the dashboard...")
 	host, port := listenHost(config.Listen), listenPort(config.Listen)
 	local := config.teamURL()
-	if err := startTeamDashboard(config, configPath); err != nil {
+	if err := startTeamDashboard(*config, configPath); err != nil {
 		return err
 	}
 
@@ -137,6 +184,77 @@ func setupManager(config Config, configPath string) error {
 	startTrayIcon(configPath)
 	openBrowser(local)
 	return nil
+}
+
+func chooseTeamAddress(config Config, configPath string) (string, error) {
+	address := firstNonEmpty(config.Listen, defaultListen)
+	if checkServer(config.teamURL(), configPath) == nil {
+		return address, nil
+	}
+	// rc3 doesn't answer that check, so stop our own job before blaming another program.
+	if err := removeBackgroundJob("devpulse-serve", "serve"); err != nil {
+		return "", err
+	}
+	host, usualPort, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", err
+	}
+	port := usualPort
+	for attempt := 0; ; attempt++ {
+		problem := portProblem(net.JoinHostPort(host, port))
+		if problem == nil {
+			break
+		}
+		suggested := nextTeamPort(host)
+		if suggested == "" {
+			return "", fmt.Errorf("the dashboard can't use the address %s: %w\nChange \"listen\" in %s, then run devpulse setup again", address, problem, configPath)
+		}
+		if attempt == 3 {
+			return "", errors.New("no usable port was chosen; run devpulse setup to try again")
+		}
+		fmt.Printf("  Port %s can't be used: %v\n", port, problem)
+		port = strings.TrimPrefix(ask("  Port for the dashboard", suggested), ":")
+	}
+	if port != usualPort && len(config.Tokens) > 0 {
+		fmt.Printf("  Devs you already added still send to port %s. Send them their new command from the Team page.\n", usualPort)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// nextTeamPort starts after 7778, which each dev's own dashboard uses.
+func nextTeamPort(host string) string {
+	for candidate := 7779; candidate < 7799; candidate++ {
+		port := strconv.Itoa(candidate)
+		if portProblem(net.JoinHostPort(host, port)) == nil {
+			return port
+		}
+	}
+	return ""
+}
+
+func portProblem(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
+		return errors.New("a port is a number from 1 to 65535")
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
+	}
+	listener.Close()
+	// Windows and macOS let two programs share a port on different addresses, so also check that nobody answers.
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "localhost"
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), time.Second)
+	if err != nil {
+		return nil
+	}
+	conn.Close()
+	return errors.New("another program is already using it")
 }
 
 func askLogin(config *Config) (string, error) {
@@ -176,9 +294,13 @@ func setupDev(config Config, configPath string) error {
 	config.Name = firstNonEmpty(config.Name, gitUserName(), currentUserName())
 	config.GitHub = firstNonEmpty(config.GitHub, githubLogin())
 	config.Machine = firstNonEmpty(config.Machine, machineID())
+	usualAddress := firstNonEmpty(config.DevListen, devAddress)
 	config.DevListen = chooseDevAddress(config.DevListen, configPath)
 
 	fmt.Printf("devpulse %s: setting up %s.\n", version, config.Name)
+	if config.DevListen != usualAddress {
+		fmt.Printf("Port %s is already in use, so your dashboard uses port %s.\n", listenPort(usualAddress), listenPort(config.DevListen))
+	}
 	if agents := installedAgents(); len(agents) > 0 {
 		fmt.Println("Coding agents found:", strings.Join(agents, ", "))
 	} else {
@@ -231,12 +353,7 @@ func chooseDevAddress(current, configPath string) string {
 	}
 	for candidate := first; candidate < first+20; candidate++ {
 		address := net.JoinHostPort(host, strconv.Itoa(candidate))
-		listener, err := net.Listen("tcp", address)
-		if err == nil {
-			listener.Close()
-			return address
-		}
-		if checkServer("http://"+address, configPath) == nil {
+		if portProblem(address) == nil || checkServer("http://"+address, configPath) == nil {
 			return address
 		}
 	}
@@ -302,7 +419,7 @@ func normalizeServer(address string) string {
 	if err != nil || parsed.Scheme != "http" || parsed.Port() != "" || parsed.Hostname() == "" {
 		return address
 	}
-	parsed.Host = net.JoinHostPort(parsed.Hostname(), "7777")
+	parsed.Host = net.JoinHostPort(parsed.Hostname(), defaultTeamPort)
 	return parsed.String()
 }
 
@@ -378,7 +495,7 @@ func listenPort(listen string) string {
 	if _, port, err := net.SplitHostPort(listen); err == nil && port != "" {
 		return port
 	}
-	return "7777"
+	return defaultTeamPort
 }
 
 func detectRepoRoots() []string {

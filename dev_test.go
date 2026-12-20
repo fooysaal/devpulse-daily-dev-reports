@@ -278,3 +278,19 @@ func TestRecountComparesEachNumber(t *testing.T) {
 		t.Errorf("commits = %d, want 7 from two repos with the same folder name", got.Commits)
 	}
 }
+
+func TestDevDashboardMovesWhenItsPortIsTaken(t *testing.T) {
+	configPath := useEmptyHome(t)
+	busy := busyAddress(t)
+	config := Config{Token: "secret", DevListen: busy}
+	if err := saveConfig(configPath, config); err != nil {
+		t.Fatal(err)
+	}
+	address := devAddressAtStart(config, configPath)
+	if address == busy || portProblem(address) != nil {
+		t.Errorf("starts on %s, which can't be used", address)
+	}
+	if saved, _ := loadConfig(configPath); saved.DevListen != address || saved.Token != "secret" {
+		t.Errorf("saved %+v, want the new address %s", saved, address)
+	}
+}

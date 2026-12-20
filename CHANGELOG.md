@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.0-rc6 (2026-12-20)
+
+### Fixed
+- Setup works again on computers where rc3 was set up with a listen address like `7000`, without the colon. Before, the dashboard never started and setup reported "connection refused" on port 7777.
+- When port 7777 is taken, setup says so and asks for another port instead of failing.
+- When another program has taken a dev's dashboard port, for example after a restart, the dashboard moves to the next free port. Before, syncing stopped.
+- An old team dashboard that can't start no longer stops a dev from joining a team.
+
+### Changed
+- The dev's command asks whether to keep a team dashboard that an earlier setup left on that computer. Press Enter to keep it.
+- Setup says when it is updating an existing dashboard, and what to do when the settings on a computer are from an earlier setup.
+
 ## v0.1.0-rc5 (2026-12-19)
 
 ### New

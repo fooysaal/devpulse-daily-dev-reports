@@ -28,7 +28,8 @@ import (
 )
 
 const (
-	defaultListen    = ":7777"
+	defaultTeamPort  = "7777"
+	defaultListen    = ":" + defaultTeamPort
 	maxRequestBytes  = 64 << 10
 	maxNameChars     = 40
 	minPasswordChars = 8

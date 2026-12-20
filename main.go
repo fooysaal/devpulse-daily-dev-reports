@@ -8,11 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +47,16 @@ func (c Config) hostsTeam() bool {
 
 func (c Config) sendsReports() bool {
 	return c.Server != "" && c.Token != ""
+}
+
+// reportsToOwnTeam is true on a manager's computer that also sends its own reports.
+func (c Config) reportsToOwnTeam() bool {
+	return c.Token != "" && slices.Contains(slices.Collect(maps.Values(c.Tokens)), c.Token)
+}
+
+func (c *Config) forgetTeam() {
+	c.TeamName, c.Listen, c.DataDir, c.GitHubToken, c.DashboardUser, c.DashboardPassword = "", "", "", "", "", ""
+	c.Managers, c.Tokens = nil, nil
 }
 
 func (c Config) teamURL() string {
@@ -148,13 +160,13 @@ func main() {
 		}
 		fmt.Println("sent to", config.Server)
 	case "tray":
-		if err := runTray(config); err != nil {
+		if err := runTray(config, *configPath); err != nil {
 			fail(err)
 		}
 	case "dev":
-		fail(serveDev(*configPath, firstNonEmpty(*addr, config.DevListen, devAddress), expandHome(firstNonEmpty(*dataDir, defaultDataDir("my-reports")))))
+		fail(serveDev(*configPath, firstNonEmpty(*addr, devAddressAtStart(config, *configPath)), expandHome(firstNonEmpty(*dataDir, defaultDataDir("my-reports")))))
 	case "serve":
-		fail(serve(*configPath, firstNonEmpty(*addr, config.Listen, defaultListen), expandHome(firstNonEmpty(*dataDir, config.DataDir, defaultDataDir("reports")))))
+		fail(serve(*configPath, firstNonEmpty(completeListenAddress(*addr), config.Listen, defaultListen), expandHome(firstNonEmpty(*dataDir, config.DataDir, defaultDataDir("reports")))))
 	default:
 		usage()
 	}
@@ -213,7 +225,24 @@ func loadConfig(path string) (Config, error) {
 	if err := json.Unmarshal(data, &config); err != nil {
 		return config, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	config.Listen = completeListenAddress(config.Listen)
 	return config, nil
+}
+
+// completeListenAddress repairs addresses like "7000", because rc3 asked for one and saved whatever was typed.
+func completeListenAddress(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return ""
+	}
+	if _, err := strconv.Atoi(address); err == nil {
+		return ":" + address
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		host = strings.Trim(address, "[]")
+	}
+	return net.JoinHostPort(host, firstNonEmpty(port, defaultTeamPort))
 }
 
 // lockConfig stops the setup, dev and serve processes from overwriting each other's changes to a shared config file.
