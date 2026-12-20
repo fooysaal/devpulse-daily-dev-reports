@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
@@ -100,15 +99,5 @@ func TestInstalledVersionIsNotOfferedAgain(t *testing.T) {
 	updates.set("v0.1.0-rc8")
 	if notice := newUpdateNotice(); notice.NeedsRestart || notice.Version != "v0.1.0-rc8" {
 		t.Errorf("when something newer comes out: %+v", notice)
-	}
-}
-
-func TestInstallCommandNamesTheOfferedVersion(t *testing.T) {
-	want := "curl -fsSL " + installScriptURL + " | DEVPULSE_VERSION=v0.2.0-rc2 sh"
-	if runtime.GOOS == "windows" {
-		want = "$env:DEVPULSE_VERSION='v0.2.0-rc2'; irm " + installPowerShellURL + " | iex"
-	}
-	if got := installVersion("v0.2.0-rc2").Command; got != want {
-		t.Errorf("got %s", got)
 	}
 }

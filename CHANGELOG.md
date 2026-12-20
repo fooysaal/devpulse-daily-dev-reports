@@ -5,7 +5,7 @@
 Run the install command one more time to get this version. After that, devpulse tells you about new ones.
 
 ### New
-- **Update now.** Both dashboards show when a new version is out. On Linux, one click installs it and restarts devpulse; `devpulse update` does the same in a terminal. Windows and macOS show the install command for now.
+- **Update now.** Both dashboards show when a new version is out. One click installs it and restarts devpulse; `devpulse update` does the same in a terminal.
 - **Your progress** on each dev's dashboard: streaks, the best 7 days, and the last 7 and 30 days compared with the days before.
 - **Performers** page for managers: compare devs and rank them by active days, commits, pushes, pull requests or improvement.
 - The Team page shows which version each dev uses.

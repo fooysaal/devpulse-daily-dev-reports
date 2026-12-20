@@ -22,7 +22,7 @@ import (
 // TestUpdateOnThisSystem installs real background jobs for the current user, so it only runs on throwaway CI computers.
 func TestUpdateOnThisSystem(t *testing.T) {
 	if os.Getenv("CI") == "" {
-		t.Skip("this test changes the user's background jobs; run it in CI")
+		t.Fatal("this test changes the user's background jobs; run it in CI")
 	}
 	extension := ""
 	if runtime.GOOS == "windows" {
@@ -48,7 +48,7 @@ func TestUpdateOnThisSystem(t *testing.T) {
 	defer github.Close()
 
 	build := func(output, version string) {
-		flags := fmt.Sprintf("-X main.version=%s -X main.releaseListURL=%s/list -X main.releasesURL=%s -X main.selfUpdateSystems=%s", version, github.URL, github.URL, runtime.GOOS)
+		flags := fmt.Sprintf("-X main.version=%s -X main.releaseListURL=%s/list -X main.releasesURL=%s", version, github.URL, github.URL)
 		if out, err := exec.Command("go", "build", "-ldflags", flags, "-o", output, ".").CombinedOutput(); err != nil {
 			t.Fatalf("build %s: %v\n%s", version, err, out)
 		}

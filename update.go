@@ -40,8 +40,6 @@ const (
 var (
 	releaseListURL = "https://api.github.com/repos/fooysaal/devpulse-daily-dev-reports/releases?per_page=30"
 	releasesURL    = "https://github.com/fooysaal/devpulse-daily-dev-reports/releases"
-	// Updating in place is only offered where it has been tried for real; the others show the install command.
-	selfUpdateSystems = "linux"
 )
 
 var (
@@ -178,10 +176,6 @@ func download(client *http.Client, address string, limit int64, to io.Writer) er
 		err = fmt.Errorf("%s is larger than expected", address)
 	}
 	return err
-}
-
-func canSelfUpdate() bool {
-	return slices.Contains(strings.Fields(selfUpdateSystems), runtime.GOOS)
 }
 
 // installUpdate replaces this program only after the new one was checked and has started once.
@@ -343,8 +337,6 @@ type updateNotice struct {
 	Version      string
 	NotesURL     string
 	NeedsRestart bool
-	CanInstall   bool
-	Install      setupCommand
 }
 
 func newUpdateNotice() updateNotice {
@@ -352,19 +344,7 @@ func newUpdateNotice() updateNotice {
 		return updateNotice{Version: installed, NotesURL: releasesURL + "/tag/" + installed, NeedsRestart: true}
 	}
 	available := updates.get()
-	return updateNotice{Version: available, NotesURL: releasesURL + "/tag/" + available, CanInstall: canSelfUpdate(), Install: installVersion(available)}
-}
-
-// installVersion names the version, because the install scripts prefer an older stable release to a newer pre-release.
-func installVersion(wanted string) setupCommand {
-	if runtime.GOOS == "windows" {
-		install := windowsInstall()
-		install.Command = "$env:DEVPULSE_VERSION='" + wanted + "'; " + install.Command
-		return install
-	}
-	install := unixInstall()
-	install.Command = strings.Replace(install.Command, "| sh", "| DEVPULSE_VERSION="+wanted+" sh", 1)
-	return install
+	return updateNotice{Version: available, NotesURL: releasesURL + "/tag/" + available}
 }
 
 type updatingPage struct {
@@ -377,7 +357,7 @@ type updatingPage struct {
 func installUpdateFromPage(command string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		newVersion := updates.get()
-		if newVersion == "" || !canSelfUpdate() {
+		if newVersion == "" {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -422,16 +402,9 @@ func updateFromTerminal() error {
 	}
 	if newVersion == "" {
 		fmt.Println("That is the newest version.")
-		if !canSelfUpdate() {
-			return nil
-		}
 		// An earlier update may have replaced the file without being able to restart the dashboards.
 		fmt.Println("Restarting devpulse to make sure it is in use.")
 		return restartAfterUpdate(version)
-	}
-	if !canSelfUpdate() {
-		fmt.Printf("%s is available. Install it with this command; your settings and reports stay:\n%s\n", newVersion, installVersion(newVersion).Command)
-		return nil
 	}
 	fmt.Printf("Installing %s...\n", newVersion)
 	if err := installUpdate(newVersion); err != nil {

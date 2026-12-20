@@ -45,7 +45,7 @@ The server names each report after the token that sent it, so one dev can't post
 
 **Forgot the password?** Run `devpulse setup` on the manager's computer, enter the same login name and choose a new one.
 
-**Updating?** When a new version is out, both dashboards show it at the top. On Linux, press **Update now** or run `devpulse update`. On Windows and macOS, or with v0.1.0-rc5 and older, run the install command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+**Updating?** When a new version is out, both dashboards show it at the top. Press **Update now** or run `devpulse update`. With v0.1.0-rc5 and older, run the install command again. Your team, login and reports stay. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 **Tried an older version before?** Devs run the full command from the manager's **Team** page. It replaces the old settings, so there is nothing to remove first. If that computer also has an old team dashboard, setup asks whether to keep it.
 
@@ -74,7 +74,7 @@ You rarely need these: setup starts everything in the background. Both dashboard
 | `devpulse send` | dev | sync now |
 | `devpulse dev` | dev | run your dashboard and automatic sync in the terminal |
 | `devpulse tray` | both | show the tray icon (Linux, Windows) |
-| `devpulse update` | both | install the newest version (Linux; shows the command elsewhere) |
+| `devpulse update` | both | install the newest version and restart devpulse |
 | `devpulse uninstall` | both | remove devpulse from this computer; devs need a token from their manager |
 | `devpulse version` | both | show the installed version |
 

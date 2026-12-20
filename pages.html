@@ -79,7 +79,6 @@
   .update { width: calc(100% - 2rem); max-width: 1048px; margin: 0 auto 1rem; background: var(--surface); border: 1px solid var(--accent); border-radius: 10px; padding: .75rem 1.25rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
   .update p { margin: 0; }
   .update a { color: var(--accent); }
-  .update code { overflow-wrap: anywhere; user-select: all; font-size: .8rem; }
   .filters { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
   .tiles b.names { font-size: 1.25rem; overflow-wrap: anywhere; }
   .ranking td { white-space: nowrap; }
@@ -104,8 +103,7 @@
 {{define "update-notice"}}{{if .Version}}<aside class="update" aria-label="devpulse update">
   {{if .NeedsRestart}}<p><strong>devpulse {{.Version}} is installed, but this dashboard still runs the old version.</strong> If you started it in a terminal, stop it and start it again. Otherwise run <code>devpulse update</code> or restart the computer.</p>
   {{else}}<p><strong>devpulse {{.Version}} is available.</strong> Your settings and reports stay. <a href="{{.NotesURL}}" target="_blank" rel="noopener noreferrer">What's new</a></p>
-  {{if .CanInstall}}<form method="post" action="/update" onsubmit="const button = this.querySelector('button'); button.disabled = true; button.textContent = 'Updating…'"><button class="primary">Update now</button></form>
-  {{else}}<details><summary>How to update</summary><p class="small">Run this on this dashboard's computer and press Enter at any question.</p><code>{{.Install.Command}}</code></details>{{end}}{{end}}
+  <form method="post" action="/update" onsubmit="const button = this.querySelector('button'); button.disabled = true; button.textContent = 'Updating…'"><button class="primary">Update now</button></form>{{end}}
 </aside>{{end}}{{end}}
 
 {{define "updating"}}{{template "head" "Update"}}
