@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.1 (2026-12-20)
+
+### Fixed
+- After a dev presses **Send update**, the page says whether the update reached the manager. The text stays in the box so it can be changed, and a line below shows when it was last sent.
+- Adding or removing a dev or manager, and every change in Settings, now says what happened.
+- If a dashboard isn't running when a form is sent, the page says so and keeps what was typed, instead of showing the browser's error page.
+- If a manager's login has ended, the login page says so, and whether the last change was lost.
+- A GitHub token that GitHub doesn't accept is no longer saved.
+- Errors such as an unknown page, a wrong day or an update that is too long are shown on a normal page with a way back. The team dashboard no longer shows where its settings file is stored.
+- In Reclaim space, a problem with the dates is shown next to the dates.
+
 ## v1.0.0 (2026-12-20)
 
 The first full release. It includes the security fixes from v0.1.0-rc5, so anyone on an older version should update soon.

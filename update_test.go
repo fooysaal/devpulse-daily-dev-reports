@@ -74,7 +74,7 @@ func TestUpdateNeedsTheRightPerson(t *testing.T) {
 
 	answer := httptest.NewRecorder()
 	newTeamDashboard(configPath, t.TempDir()).handler().ServeHTTP(answer, httptest.NewRequest(http.MethodPost, "/update", nil))
-	if answer.Header().Get("Location") != "/login" {
+	if answer.Header().Get("Location") != "/login?ended=change" {
 		t.Errorf("updating is open without logging in: %d", answer.Code)
 	}
 

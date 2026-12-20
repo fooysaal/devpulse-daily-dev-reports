@@ -6,6 +6,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -258,7 +259,7 @@ func TestManagerSettings(t *testing.T) {
 	}
 
 	_, body := server.post(here, "/settings/team", url.Values{"name": {"Web <Team>"}})
-	expectText(t, body, "Saved.")
+	expectText(t, body, "The team name was saved.")
 	expectText(t, body, "<strong>Web &lt;Team&gt;</strong>")
 
 	_, body = server.post(here, "/settings/password", url.Values{"current": {"wrong"}, "password": {"new-password"}})
@@ -266,8 +267,9 @@ func TestManagerSettings(t *testing.T) {
 	_, body = server.post(here, "/settings/password", url.Values{"current": {"old-password"}, "password": {"short"}})
 	expectText(t, body, "at least 8")
 	_, body = server.post(here, "/settings/password", url.Values{"current": {"old-password"}, "password": {"new-password"}})
-	expectText(t, body, "Saved.")
+	expectText(t, body, "Your password was changed.")
 	_, body = server.get(elsewhere, "/")
+	expectText(t, body, "Your login has ended")
 	expectText(t, body, "Login name")
 	_, body = server.post(elsewhere, "/login", url.Values{"name": {"boss"}, "password": {"new-password"}})
 	expectText(t, body, "Log out boss")
@@ -358,4 +360,101 @@ func TestPasswordChangeCannotRestoreARemovedManager(t *testing.T) {
 	if _, found := server.config().Managers["removed"]; found {
 		t.Error("the removed manager is back")
 	}
+}
+
+func TestManagerSeesWhatHappened(t *testing.T) {
+	server := startTeamServer(t, Config{DashboardUser: "boss", DashboardPassword: "long-password"})
+	browser := server.browser()
+	server.post(browser, "/login", url.Values{"name": {"boss"}, "password": {"long-password"}})
+	dev, manager := url.Values{"name": {"Ann"}}, url.Values{"name": {"lead"}, "password": {"long-password"}}
+	for _, step := range []struct {
+		path string
+		form url.Values
+		want string
+	}{
+		{"/team/devs", dev, "Ann was added. Send them the setup command below."},
+		{"/team/devs", url.Values{"name": {"ann"}}, `name="name" value="ann"`},
+		{"/team/devs/remove", dev, "The dev was removed"},
+		{"/team/managers", url.Values{"name": {"lead"}, "password": {"short"}}, `name="name" value="lead"`},
+		{"/team/managers", manager, "The manager was added."},
+		{"/team/managers/remove", manager, "The manager was removed"},
+		{"/settings/team", url.Values{"name": {strings.Repeat("x", 41)}}, strings.Repeat("x", 41)},
+	} {
+		_, body := server.post(browser, step.path, step.form)
+		expectText(t, body, step.want)
+	}
+
+	_, body := server.get(browser, "/team?added=Nobody&done=invented")
+	if strings.Contains(body, "Nobody") || strings.Contains(body, `class="done"`) {
+		t.Error("a link can show a made-up success message")
+	}
+	_, body = server.get(browser, "/settings?from=2026-02-02&to=2026-01-01")
+	expectText(t, body[strings.Index(body, "Reclaim space"):], "The first day is after the last day.")
+	for _, path := range []string{"/nothing-here", "/team/devs", "/?date=nonsense"} {
+		status, body := server.get(browser, path)
+		if status != http.StatusNotFound && status != http.StatusBadRequest {
+			t.Errorf("%s answered %d", path, status)
+		}
+		expectText(t, body, "Open the dashboard")
+	}
+}
+
+func TestLoginPageExplainsAnEndedLogin(t *testing.T) {
+	server := startTeamServer(t, Config{DashboardUser: "boss", DashboardPassword: "long-password"})
+	address, _ := url.Parse(server.URL)
+	browser := server.browser()
+	_, body := server.get(browser, "/team")
+	if strings.Contains(body, "Your login has ended") {
+		t.Error("told someone who was never logged in that their login ended")
+	}
+	_, body = server.post(browser, "/team/devs", url.Values{"name": {"Ann"}})
+	expectText(t, body, "last change wasn't saved")
+	browser.Jar.SetCookies(address, []*http.Cookie{{Name: sessionCookie, Value: "from-before-a-restart"}})
+	_, body = server.get(browser, "/team")
+	expectText(t, body, "Your login has ended, so please log in again.</p>")
+	_, body = server.post(browser, "/team/devs", url.Values{"name": {"Ann"}})
+	expectText(t, body, "last change wasn't saved")
+}
+
+func TestUnreadableSettingsStayPrivate(t *testing.T) {
+	server := startTeamServer(t, Config{})
+	if err := os.WriteFile(server.configPath, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, body := server.get(server.browser(), "/login")
+	expectText(t, body, "can&#39;t read its settings file")
+	if strings.Contains(body, server.configPath) {
+		t.Error("the login page shows where the settings are stored")
+	}
+}
+
+func TestGitHubTokenIsCheckedBeforeSaving(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer good" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer github.Close()
+	original := githubAPI
+	defer func() { githubAPI = original }()
+	githubAPI = github.URL
+
+	server := startTeamServer(t, Config{DashboardUser: "boss", DashboardPassword: "long-password"})
+	browser := server.browser()
+	server.post(browser, "/login", url.Values{"name": {"boss"}, "password": {"long-password"}})
+	save := func(token, want, stored string) {
+		t.Helper()
+		_, body := server.post(browser, "/settings/github", url.Values{"token": {token}})
+		expectText(t, body, want)
+		if got := server.config().GitHubToken; got != stored {
+			t.Errorf("after saving %q the stored token is %q, want %q", token, got, stored)
+		}
+	}
+	save("bad", "it wasn&#39;t saved", "")
+	save(" good ", "works and was saved", "good")
+	save("bad", "it wasn&#39;t saved", "good")
+	save("two\nlines", "it wasn&#39;t saved", "good")
+	save("", "was removed", "")
+	githubAPI = "http://127.0.0.1:1"
+	save("unchecked", "couldn&#39;t be reached", "unchecked")
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -67,9 +68,18 @@ func TestDevDashboard(t *testing.T) {
 	_, body := readResponse(t, response)
 	expectText(t, body, "fixed the login")
 	expectText(t, body, "Synced just now")
+	expectText(t, body, "Your update was sent to your manager.")
+	expectText(t, body, "last sent at")
 	if reports := loadReports(team.dataDir, time.Now().Format(time.DateOnly)); len(reports) != 1 || reports[0].Note != "fixed the login" {
 		t.Errorf("the manager got %+v", reports)
 	}
+
+	response, err = http.PostForm(server.URL+"/note", url.Values{"note": {""}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body = readResponse(t, response)
+	expectText(t, body, "The update from this computer was removed.")
 
 	response, err = http.Get(server.URL + "/status")
 	if err != nil {
@@ -164,7 +174,9 @@ func TestNoteStaysOnTheDayThePageWasOpened(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, body := readResponse(t, response)
-	expectText(t, body, "was saved for")
+	expectText(t, body, "hasn't reached your manager yet")
+	expectText(t, body, "It counts for "+yesterday.Format("2 January"))
+	expectText(t, body, html.EscapeString("Can't reach the team dashboard"))
 	if report, _ := readReport(path); report.Note != "late note" || !report.SyncedAt.IsZero() {
 		t.Errorf("yesterday's report = %+v", report)
 	}
@@ -209,13 +221,13 @@ func TestDevSettings(t *testing.T) {
 		t.Errorf("rejected settings were saved: %+v", config)
 	}
 	body := save("\r\n ~/work \r\n", "dev-1")
-	expectText(t, body, "Saved.")
+	expectText(t, body, "Your settings were saved.")
 	expectText(t, body, repo)
-	expectText(t, save(strings.Repeat("~/work\n", maxRequestBytes/7+1), "dev-2"), "that is too large")
+	expectText(t, save(strings.Repeat("~/work\n", maxRequestBytes/7+1), "dev-2"), "That is too large")
 	if config, _ := loadConfig(configPath); config.GitHub != "dev-1" || len(config.Roots) != 1 || config.Token != "secret" {
 		t.Errorf("config = %+v", config)
 	}
-	expectText(t, save("~/work", "jane_acme"), "Saved.")
+	expectText(t, save("~/work", "jane_acme"), "Your settings were saved.")
 
 	response, err := http.Get(server.URL + "/help")
 	if err != nil {
@@ -292,5 +304,37 @@ func TestDevDashboardMovesWhenItsPortIsTaken(t *testing.T) {
 	}
 	if saved, _ := loadConfig(configPath); saved.DevListen != address || saved.Token != "secret" {
 		t.Errorf("saved %+v, want the new address %s", saved, address)
+	}
+}
+
+func TestNoteResultSurvivesTheNextSync(t *testing.T) {
+	dashboard := &devDashboard{configPath: filepath.Join(t.TempDir(), "devpulse.json"), dataDir: t.TempDir()}
+	if err := saveConfig(dashboard.configPath, Config{Name: "Dev", Token: "secret", Server: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+	today := time.Now().Format(time.DateOnly)
+	path := myReportPath(dashboard.dataDir, today)
+	save := func(syncedAt time.Time) {
+		t.Helper()
+		if err := writeJSON(path, Report{Date: today, Note: "done", SyncedAt: syncedAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(time.Now())
+	dashboard.rememberNoteResult(path, today)
+	save(time.Time{})
+
+	show := func(address string) string {
+		recorder := httptest.NewRecorder()
+		dashboard.showPage(recorder, httptest.NewRequest(http.MethodGet, address, nil))
+		return recorder.Body.String()
+	}
+	const sent = "Your update was sent to your manager."
+	if strings.Contains(show("/"), sent) {
+		t.Error("another open page took the result")
+	}
+	expectText(t, show("/?noted"), sent)
+	if strings.Contains(show("/?noted"), sent) {
+		t.Error("the result was shown twice")
 	}
 }

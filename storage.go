@@ -72,6 +72,7 @@ type storagePanel struct {
 	From      string
 	To        string
 	Selected  *storedReportFiles
+	Error     string
 	Reclaimed bool
 }
 

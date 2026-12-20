@@ -10,14 +10,14 @@
     color-scheme: light dark;
     --page: #f6f6f5; --surface: #ffffff; --line: #e2e2e0; --text: #191919; --muted: #666666;
     --accent: #2370cd; --on-accent: #ffffff; --prompts: #257de0; --commits: #f47230;
-    --bad: #b3261e; --bad-surface: #fdecea;
+    --bad: #b3261e; --bad-surface: #fdecea; --good: #1b6b3a; --good-surface: #e6f4ea;
     font-family: system-ui, sans-serif; line-height: 1.5;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --page: #101010; --surface: #191919; --line: #333333; --text: #efefef; --muted: #9c9c9c;
       --accent: #84b9f3; --on-accent: #101010; --prompts: #338ced; --commits: #e76624;
-      --bad: #ffb4ab; --bad-surface: #3a1a17;
+      --bad: #ffb4ab; --bad-surface: #3a1a17; --good: #8fd9a8; --good-surface: #15301f;
     }
   }
   * { box-sizing: border-box; }
@@ -60,6 +60,7 @@
   .command code { flex: 1; min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: 7px; padding: .5rem .75rem; font-size: .8rem; overflow-wrap: anywhere; user-select: all; }
   summary, .howto a { cursor: pointer; color: var(--accent); }
   .problem { background: var(--bad-surface); color: var(--bad); border-radius: 7px; padding: .6rem .9rem; margin: 0 0 1rem; }
+  .done { background: var(--good-surface); color: var(--good); border-radius: 7px; padding: .6rem .9rem; margin: 0 0 1rem; }
   .login { max-width: 380px; margin: 12vh auto 0; padding: 0 1rem; }
   .login form > * { margin-bottom: .9rem; }
   .login button { width: 100%; }
@@ -85,6 +86,40 @@
   .ranking th.name, .ranking td.name, .ranking td.none { text-align: left; white-space: normal; }
   .ranking td.name { overflow-wrap: anywhere; min-width: 8rem; }
 </style>
+<script>
+  document.addEventListener("submit", async event => {
+    const form = event.target;
+    if (form.method !== "post") return;
+    event.preventDefault();
+    if (form.dataset.confirm && !confirm(form.dataset.confirm)) return;
+    const button = form.querySelector("button");
+    button.dataset.label = button.textContent;
+    button.disabled = true;
+    if (form.dataset.busy) button.textContent = form.dataset.busy;
+    document.getElementById("not-answering")?.remove();
+    // Ask first, because the browser's own error page would throw away what was typed.
+    try {
+      const answer = await fetch("/health", { signal: AbortSignal.timeout?.(10000) });
+      if (!answer.ok) throw new Error(answer.status);
+    } catch {
+      const problem = Object.assign(document.createElement("p"), { id: "not-answering", className: "problem", role: "alert",
+        textContent: "This dashboard isn't answering, so nothing was sent or changed. What you typed is still here. Check that devpulse is running, then try again." });
+      form.before(problem);
+      problem.scrollIntoView({ block: "nearest" });
+      button.disabled = false;
+      button.textContent = button.dataset.label;
+      return;
+    }
+    form.submit();
+  });
+  addEventListener("pageshow", () => document.querySelectorAll("button:disabled").forEach(button => {
+    button.disabled = false;
+    if (button.dataset.label) button.textContent = button.dataset.label;
+  }));
+  addEventListener("DOMContentLoaded", () => {
+    if (/[?&](done|noted|added|ended|reclaimed)\b/.test(location.search)) history.replaceState(null, "", location.pathname + location.hash);
+  });
+</script>
 </head>
 <body>{{end}}
 
@@ -103,7 +138,7 @@
 {{define "update-notice"}}{{if .Version}}<aside class="update" aria-label="devpulse update">
   {{if .NeedsRestart}}<p><strong>devpulse {{.Version}} is installed, but this dashboard still runs the old version.</strong> If you started it in a terminal, stop it and start it again. Otherwise run <code>devpulse update</code> or restart the computer.</p>
   {{else}}<p><strong>devpulse {{.Version}} is available.</strong> Your settings and reports stay. <a href="{{.NotesURL}}" target="_blank" rel="noopener noreferrer">What's new</a></p>
-  <form method="post" action="/update" onsubmit="const button = this.querySelector('button'); button.disabled = true; button.textContent = 'Updating…'"><button class="primary">Update now</button></form>{{end}}
+  <form method="post" action="/update" data-busy="Updating…"><button class="primary">Update now</button></form>{{end}}
 </aside>{{end}}{{end}}
 
 {{define "updating"}}{{template "head" "Update"}}
@@ -125,14 +160,22 @@
 
 {{define "link"}}<a href="{{.Address}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
 
-{{define "messages"}}{{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}{{if .Saved}}<p class="note" role="status">Saved.</p>{{end}}{{end}}
+{{define "messages"}}{{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}{{if .Done}}<p class="done" role="status">✓ {{.Done}}</p>{{end}}{{end}}
+
+{{define "problem"}}{{template "head" "Problem"}}
+<main class="login">
+  <h1>devpulse</h1>
+  <p class="problem" role="alert">{{.Message}}</p>
+  <p><a href="/">Open the dashboard</a></p>
+</main></body></html>{{end}}
 
 {{define "login"}}{{template "head" "Log in"}}
 <main class="login">
   <h1>devpulse</h1>
   {{if .NoLogins}}<p class="problem">No login has been created yet. Run <code>devpulse setup</code> on the computer that hosts this dashboard.</p>{{end}}
   {{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}
-  <form method="post" action="/login" class="panel">
+  {{if .LoginEnded}}<p class="note" role="status">Your login has ended, so please log in again.{{if .ChangeLost}} Your last change wasn't saved.{{end}}</p>{{end}}
+  <form method="post" action="/login" class="panel" data-busy="Logging in…">
     <div><label for="name">Login name</label><input id="name" name="name" value="{{.Name}}" autocomplete="username" autocapitalize="none" required autofocus></div>
     <div><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required></div>
     <button class="primary">Log in</button>
@@ -218,12 +261,12 @@
 {{template "nav" .Nav}}
 <main>
   <h1>Team</h1>
-  {{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}
+  {{template "messages" .}}
   <section class="panel">
     <h2>Devs</h2>
     <p class="muted">Add a dev, then send them their command. They paste it into a terminal and everything else is automatic.</p>
     <form method="post" action="/team/devs" class="row">
-      <div><label for="dev">Dev's name</label><input id="dev" name="name" maxlength="{{.MaxName}}" required></div>
+      <div><label for="dev">Dev's name</label><input id="dev" name="name" value="{{.NewDev}}" maxlength="{{.MaxName}}" required></div>
       <button class="primary">Add dev</button>
     </form>
     <br>
@@ -247,7 +290,7 @@
     <h2>Managers</h2>
     <p class="muted">Managers can see every report and change the team. Give them their login name and password yourself.</p>
     <form method="post" action="/team/managers" class="row">
-      <div><label for="manager">Login name</label><input id="manager" name="name" maxlength="{{.MaxName}}" autocomplete="off" autocapitalize="none" required></div>
+      <div><label for="manager">Login name</label><input id="manager" name="name" value="{{.NewManager}}" maxlength="{{.MaxName}}" autocomplete="off" autocapitalize="none" required></div>
       <div><label for="password">Password ({{.MinPassword}}+ characters)</label><input id="password" name="password" type="password" minlength="{{.MinPassword}}" autocomplete="new-password" required></div>
       <button class="primary">Add manager</button>
     </form>
@@ -257,7 +300,6 @@
     </div>{{end}}
   </section>
 </main>
-{{template "confirm-script"}}
 {{template "copy-script"}}
 </body></html>{{end}}
 
@@ -268,14 +310,16 @@
     <form method="post" action="/sync" data-busy="Syncing…"><button class="primary">Sync now</button></form>
   </div>
   <p class="{{if .StatusOK}}muted{{else}}problem{{end}}" role="status">{{.Status}}{{if gt .Waiting 1}} ({{.Waiting}} days waiting to be sent){{end}}</p>
-  {{if .NotedDay}}<p class="note" role="status">Your update was saved for {{.NotedDay}}, the day that page was opened.</p>{{end}}
   {{template "tiles" .Today}}
-  <section class="panel">
+  <section class="panel" id="update">
     <h2>Update for your manager</h2>
+    {{with .NoteResult}}{{if .Sent}}<p class="done" role="status">✓ {{if .Removed}}The update from this computer was removed.{{else}}Your update was sent to your manager.{{end}}{{if .PastDay}} It counts for {{.PastDay}}, the day that page was opened.{{end}}</p>
+    {{else}}<p class="problem" role="alert">Your change is saved on this computer, but it hasn't reached your manager yet.{{if .PastDay}} It counts for {{.PastDay}}, the day that page was opened.{{end}} {{.Problem}}</p>{{end}}{{end}}
     <form method="post" action="/note" data-busy="Sending…">
       <input type="hidden" name="date" value="{{.Today.Date}}">
       <label for="note" class="muted">What you worked on today, or anything blocking you</label>
       <textarea id="note" name="note" rows="4" maxlength="{{.MaxNoteChars}}">{{.Today.Note}}</textarea>
+      {{if .NoteSentAt}}<p class="muted small">Your manager has the text above, last sent at {{.NoteSentAt}}. To change it, edit it and send it again.</p>{{end}}
       <p><button class="primary">Send update</button></p>
     </form>
   </section>
@@ -309,19 +353,8 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && new Date().toDateString() !== openedOn && note.value === note.defaultValue) location.replace("/");
   });
-  document.querySelectorAll("[data-busy]").forEach(form =>
-    form.addEventListener("submit", () => {
-      const button = form.querySelector("button");
-      button.disabled = true;
-      button.textContent = form.dataset.busy;
-    }));
 </script>
 </body></html>{{end}}
-
-{{define "confirm-script"}}<script>
-  document.querySelectorAll("[data-confirm]").forEach(form =>
-    form.addEventListener("submit", event => { if (!confirm(form.dataset.confirm)) event.preventDefault(); }));
-</script>{{end}}
 
 {{define "copy-script"}}<script>
   // navigator.clipboard only exists on https and localhost, and this page is usually opened over http on the LAN.
@@ -364,14 +397,15 @@
   <section class="panel">
     <h2>Pull request counts <span class="muted">(optional)</span></h2>
     <p class="muted">Add a read-only GitHub token to count pull requests. {{if .HasGitHubToken}}A token is saved; saving an empty box removes it.{{else}}Without one, PRs show as n/a.{{end}}</p>
-    <form method="post" action="/settings/github" class="row">
+    <form method="post" action="/settings/github" class="row" data-busy="Checking…">
       <div><label for="token">GitHub token</label><input id="token" name="token" type="password" autocomplete="off"{{if .HasGitHubToken}} placeholder="Saved"{{end}}></div>
       <button class="primary">Save</button>
     </form>
   </section>
   {{with .Storage}}<section class="panel" id="storage">
     <h2>Reclaim space</h2>
-    {{if .Reclaimed}}<p class="note" role="status">The reports were deleted.</p>{{end}}
+    {{if .Reclaimed}}<p class="done" role="status">✓ The reports were deleted.</p>{{end}}
+    {{if .Error}}<p class="problem" role="alert">{{.Error}}</p>{{end}}
     <p class="muted">{{if .All.Paths}}{{.All.Count}} on this dashboard's computer use about {{.All.Size}}. Choose a date range to see how much of it you can free.{{else}}No reports are stored yet.{{end}}</p>
     {{if .All.Paths}}<form action="/settings#storage" class="row">
       <div><label for="from">First day</label><input id="from" type="date" name="from" value="{{.From}}" required></div>
@@ -380,12 +414,11 @@
     </form>{{end}}
     {{with .Selected}}{{if .Paths}}<form method="post" action="/settings/reclaim" data-confirm="Delete {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}? This can't be undone.">
       <input type="hidden" name="from" value="{{$.Storage.From}}"><input type="hidden" name="to" value="{{$.Storage.To}}">
-      <p><strong>About {{.Size}} can be freed:</strong> {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}. Those days will be empty on the overview and no longer count on the Performers page. Today's numbers come back with the next sync.</p>
+      <p role="status"><strong>About {{.Size}} can be freed:</strong> {{.Count}} from {{$.Storage.From}} to {{$.Storage.To}}. Those days will be empty on the overview and no longer count on the Performers page. Today's numbers come back with the next sync.</p>
       <p><button class="primary">Delete these reports</button></p>
-    </form>{{else}}<p>There are no reports from {{$.Storage.From}} to {{$.Storage.To}}.</p>{{end}}{{end}}
+    </form>{{else}}<p class="note" role="status">There are no reports from {{$.Storage.From}} to {{$.Storage.To}}.</p>{{end}}{{end}}
   </section>{{end}}
 </main>
-{{template "confirm-script"}}
 </body></html>{{end}}
 
 {{define "dev-settings"}}{{template "head" "Settings"}}
@@ -452,7 +485,7 @@
   <h1>Help</h1>
   <section class="panel howto">
     <h2>How to</h2>
-    <details open><summary>Send an update to your manager</summary><p>Write it on <a href="/">Today</a> and press <strong>Send update</strong>. You can change it as often as you like during the day.</p></details>
+    <details open><summary>Send an update to your manager</summary><p>Write it on <a href="/">Today</a> and press <strong>Send update</strong>. The page then says whether it reached your manager. The text stays in the box, so you can change it and send it again during the day.</p></details>
     <details><summary>Sync your numbers</summary><p>They sync by themselves every {{.SyncMinutes}} minutes. Press <strong>Sync now</strong> to send them right away. If the team dashboard can't be reached, they're kept and sent later.</p></details>
     <details><summary>Fix missing commits</summary><p>Check in <a href="/settings">Settings</a> that your repo is in the list, and add its folder if it isn't. Commits count when their author email matches <code>git config user.email</code> in that repo.</p></details>
     <details><summary>Use a second computer</summary><p>Run the same setup command there. Your manager sees one card with both combined.</p></details>

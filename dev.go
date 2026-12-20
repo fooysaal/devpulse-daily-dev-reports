@@ -127,6 +127,7 @@ type devDashboard struct {
 	statusLock  sync.Mutex
 	lastAttempt time.Time
 	lastError   error
+	lastNote    *noteResult
 }
 
 // devAddressAtStart moves to a free port when another program took the usual one, so that reports keep syncing.
@@ -160,6 +161,7 @@ func serveDev(configPath, addr, dataDir string) error {
 func (d *devDashboard) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", answerHealth(d.configPath))
+	mux.HandleFunc("GET /", showNotFound)
 	mux.HandleFunc("GET /{$}", d.showPage)
 	mux.HandleFunc("GET /status", d.showStatus)
 	mux.HandleFunc("POST /sync", func(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +245,7 @@ func (d *devDashboard) syncLocked() {
 func (d *devDashboard) saveNote(w http.ResponseWriter, r *http.Request) {
 	note := strings.TrimSpace(strings.ReplaceAll(r.FormValue("note"), "\r\n", "\n"))
 	if utf8.RuneCountInString(note) > maxNoteChars {
-		http.Error(w, "that note is too long", http.StatusBadRequest)
+		showProblem(w, http.StatusBadRequest, fmt.Sprintf("An update can have up to %d characters, so yours wasn't saved. Go back and shorten it.", maxNoteChars))
 		return
 	}
 	d.syncing.Lock()
@@ -253,22 +255,49 @@ func (d *devDashboard) saveNote(w http.ResponseWriter, r *http.Request) {
 	path := myReportPath(d.dataDir, filepath.Base(date))
 	report, err := readReport(path)
 	if err != nil && date != today {
-		http.Error(w, "there is no report for that day", http.StatusBadRequest)
+		showProblem(w, http.StatusBadRequest, "There is no report for that day, so your update wasn't saved.")
 		return
 	}
 	report.Date = date
 	report.Note = note
 	report.SyncedAt = time.Time{}
 	if err := writeJSON(path, report); err != nil {
-		http.Error(w, "could not save your note: "+err.Error(), http.StatusInternalServerError)
+		showProblem(w, http.StatusInternalServerError, "Your update couldn't be saved on this computer: "+err.Error())
 		return
 	}
 	d.syncLocked()
-	next := "/"
-	if date != today {
-		next = "/?noted=" + date
+	d.rememberNoteResult(path, today)
+	http.Redirect(w, r, "/?noted#update", http.StatusSeeOther)
+}
+
+// rememberNoteResult runs while syncing is locked, because the next sync marks today's report as not sent until it is done.
+func (d *devDashboard) rememberNoteResult(path, today string) {
+	report, err := readReport(path)
+	if err != nil {
+		log.Printf("read the saved update: %v", err)
+		return
 	}
-	http.Redirect(w, r, next, http.StatusSeeOther)
+	_, lastError := d.status()
+	problem, _ := syncStatus(report.SyncedAt, lastError, time.Now())
+	result := noteResult{Sent: !report.SyncedAt.IsZero(), Removed: report.Note == "", Problem: problem}
+	if day, err := time.Parse(time.DateOnly, report.Date); err == nil && report.Date != today {
+		result.PastDay = day.Format("2 January")
+	}
+	d.statusLock.Lock()
+	defer d.statusLock.Unlock()
+	d.lastNote = &result
+}
+
+func (d *devDashboard) takeNoteResult() *noteResult {
+	d.statusLock.Lock()
+	defer d.statusLock.Unlock()
+	result := d.lastNote
+	d.lastNote = nil
+	return result
+}
+
+func showUnreadableDevSettings(w http.ResponseWriter, err error) {
+	showProblem(w, http.StatusInternalServerError, "devpulse can't read its settings file. Correct the file, then try again. "+err.Error())
 }
 
 type devSettingsPage struct {
@@ -277,8 +306,8 @@ type devSettingsPage struct {
 	Roots  string
 	Repos  []string
 	Server string
-	Saved  bool
 	Error  string
+	Done   string
 }
 
 func devNav(page string, config Config) navBar {
@@ -288,7 +317,7 @@ func devNav(page string, config Config) navBar {
 func (d *devDashboard) showSettings(w http.ResponseWriter, r *http.Request) {
 	config, err := loadConfig(d.configPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		showUnreadableDevSettings(w, err)
 		return
 	}
 	renderPage(w, "dev-settings", devSettingsPage{
@@ -297,7 +326,7 @@ func (d *devDashboard) showSettings(w http.ResponseWriter, r *http.Request) {
 		Roots:  strings.Join(config.Roots, "\n"),
 		Repos:  findRepos(config.Roots),
 		Server: config.Server,
-		Saved:  r.URL.Query().Has("saved"),
+		Done:   doneMessages[r.URL.Query().Get("done")],
 	})
 }
 
@@ -324,7 +353,7 @@ func (d *devDashboard) saveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.sync()
-	http.Redirect(w, r, "/settings?saved", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings?done=dev-settings", http.StatusSeeOther)
 }
 
 func checkDevSettings(github, rootsText string) (roots []string, err error) {
@@ -350,7 +379,7 @@ func checkDevSettings(github, rootsText string) (roots []string, err error) {
 func (d *devDashboard) showHelp(w http.ResponseWriter, r *http.Request) {
 	config, err := loadConfig(d.configPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		showUnreadableDevSettings(w, err)
 		return
 	}
 	renderPage(w, "dev-help", newHelpPage(devNav("help", config)))
@@ -383,6 +412,13 @@ type historyChart struct {
 	Bars  []historyBar
 }
 
+type noteResult struct {
+	Sent    bool
+	Removed bool
+	Problem string
+	PastDay string
+}
+
 type devPage struct {
 	Nav          navBar
 	Today        Report
@@ -393,13 +429,14 @@ type devPage struct {
 	StatusOK     bool
 	Waiting      int
 	MaxNoteChars int
-	NotedDay     string
+	NoteResult   *noteResult
+	NoteSentAt   string
 }
 
 func (d *devDashboard) showPage(w http.ResponseWriter, r *http.Request) {
 	config, err := loadConfig(d.configPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		showUnreadableDevSettings(w, err)
 		return
 	}
 	_, lastError := d.status()
@@ -423,10 +460,13 @@ func (d *devDashboard) showPage(w http.ResponseWriter, r *http.Request) {
 			data.Waiting++
 		}
 	}
-	if noted, err := time.Parse(time.DateOnly, r.URL.Query().Get("noted")); err == nil {
-		data.NotedDay = noted.Format("2 January")
-	}
 	data.Status, data.StatusOK = syncStatus(data.Today.SyncedAt, lastError, now)
+	if r.URL.Query().Has("noted") {
+		data.NoteResult = d.takeNoteResult()
+	}
+	if data.Today.Note != "" && !data.Today.SyncedAt.IsZero() {
+		data.NoteSentAt = data.Today.SyncedAt.Local().Format("15:04")
+	}
 	renderPage(w, "dev", data)
 }
 

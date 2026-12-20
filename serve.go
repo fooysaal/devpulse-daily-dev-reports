@@ -41,7 +41,12 @@ const (
 	failedLoginPause = time.Minute
 	requestTimeout   = 30 * time.Second
 	idleTimeout      = 2 * time.Minute
+
+	githubCheckTimeout = 10 * time.Second
 )
+
+// githubAPI is a variable so that tests can replace it.
+var githubAPI = "https://api.github.com"
 
 //go:embed pages.html
 var pagesHTML string
@@ -120,9 +125,9 @@ func onlyCompleteForms(next http.Handler) http.Handler {
 		var tooLarge *http.MaxBytesError
 		switch {
 		case errors.As(err, &tooLarge):
-			http.Error(w, "that is too large", http.StatusRequestEntityTooLarge)
+			showProblem(w, http.StatusRequestEntityTooLarge, "That is too large, so nothing was saved. Go back and shorten it.")
 		case err != nil && !errors.Is(err, http.ErrNotMultipart):
-			http.Error(w, "the form did not arrive completely; go back and try again", http.StatusBadRequest)
+			showProblem(w, http.StatusBadRequest, "The form didn't arrive completely, so nothing was saved. Go back and try again.")
 		default:
 			next.ServeHTTP(w, r)
 		}
@@ -136,6 +141,7 @@ func (t *teamDashboard) handler() http.Handler {
 	mux.HandleFunc("GET /login", t.showLogin)
 	mux.HandleFunc("POST /login", t.logIn)
 	mux.HandleFunc("POST /logout", t.logOut)
+	mux.HandleFunc("GET /", showNotFound)
 	mux.HandleFunc("GET /{$}", t.managersOnly(t.showOverview))
 	mux.HandleFunc("GET /performers", t.managersOnly(t.showPerformers))
 	mux.HandleFunc("GET /team", t.managersOnly(t.showTeam))
@@ -173,6 +179,26 @@ func renderPage(w http.ResponseWriter, name string, data any) {
 	if err := pages.ExecuteTemplate(w, name, data); err != nil {
 		log.Printf("render %s: %v", name, err)
 	}
+}
+
+type problemPage struct {
+	Message string
+}
+
+func showProblem(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	renderPage(w, "problem", problemPage{Message: message})
+}
+
+func showNotFound(w http.ResponseWriter, r *http.Request) {
+	showProblem(w, http.StatusNotFound, "There is no page at this address.")
+}
+
+// showUnreadableSettings keeps the details in the log, because anyone on the network can open the login page.
+func showUnreadableSettings(w http.ResponseWriter, err error) {
+	log.Printf("read settings: %v", err)
+	showProblem(w, http.StatusInternalServerError, "This dashboard can't read its settings file. Run devpulse setup on the dashboard's computer to see what's wrong.")
 }
 
 func hashOldLogin(config *Config) error {
@@ -215,24 +241,30 @@ func passwordMatches(stored, password string) bool {
 }
 
 type loginPage struct {
-	Name     string
-	Error    string
-	NoLogins bool
+	Name       string
+	Error      string
+	NoLogins   bool
+	LoginEnded bool
+	ChangeLost bool
 }
 
 func (t *teamDashboard) showLogin(w http.ResponseWriter, r *http.Request) {
 	config, err := loadConfig(t.configPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		showUnreadableSettings(w, err)
 		return
 	}
-	renderPage(w, "login", loginPage{NoLogins: len(config.Managers) == 0})
+	renderPage(w, "login", loginPage{
+		NoLogins:   len(config.Managers) == 0,
+		LoginEnded: r.URL.Query().Has("ended"),
+		ChangeLost: r.URL.Query().Get("ended") == "change",
+	})
 }
 
 func (t *teamDashboard) logIn(w http.ResponseWriter, r *http.Request) {
 	config, err := loadConfig(t.configPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		showUnreadableSettings(w, err)
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
@@ -304,16 +336,27 @@ func (t *teamDashboard) managersOnly(next managerHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		config, err := loadConfig(t.configPath)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			showUnreadableSettings(w, err)
 			return
 		}
 		manager := t.loggedInManager(r, config)
 		if manager == "" {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			http.Redirect(w, r, loginAddress(r), http.StatusSeeOther)
 			return
 		}
 		next(w, r, config, manager)
 	}
+}
+
+// loginAddress lets the login page explain why someone who was logged in sees it again.
+func loginAddress(r *http.Request) string {
+	if r.Method == http.MethodPost {
+		return "/login?ended=change"
+	}
+	if _, err := r.Cookie(sessionCookie); err != nil {
+		return "/login"
+	}
+	return "/login?ended"
 }
 
 func (t *teamDashboard) loggedInManager(r *http.Request, config Config) string {
@@ -370,7 +413,7 @@ func (t *teamDashboard) showOverview(w http.ResponseWriter, r *http.Request, con
 	today := time.Now().Format(time.DateOnly)
 	date := firstNonEmpty(r.URL.Query().Get("date"), today)
 	if _, err := time.Parse(time.DateOnly, date); err != nil {
-		http.Error(w, "invalid date", http.StatusBadRequest)
+		showProblem(w, http.StatusBadRequest, "That isn't a valid day. Choose one on the overview.")
 		return
 	}
 	reports := loadReports(t.dataDir, date)
@@ -505,7 +548,10 @@ type teamPage struct {
 	Devs        []devAccess
 	MinPassword int
 	MaxName     int
+	NewDev      string
+	NewManager  string
 	Error       string
+	Done        string
 }
 
 func (t *teamDashboard) installUpdate(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
@@ -525,10 +571,17 @@ func (t *teamDashboard) renderTeam(w http.ResponseWriter, r *http.Request, confi
 		MinPassword: minPasswordChars,
 		MaxName:     maxNameChars,
 		Error:       problem,
+		Done:        doneMessages[r.URL.Query().Get("done")],
+	}
+	if problem != "" {
+		data.NewDev, data.NewManager = typedName(r, "/team/devs"), typedName(r, "/team/managers")
 	}
 	server := serverAddress(r)
 	versions := devVersions(t.dataDir)
 	for _, name := range sortedKeys(config.Tokens) {
+		if name == r.URL.Query().Get("added") {
+			data.Done = name + " was added. Send them the setup command below."
+		}
 		unix, windows := devCommands(name, config.Tokens[name], server)
 		data.Devs = append(data.Devs, devAccess{
 			Name:      name,
@@ -543,6 +596,26 @@ func (t *teamDashboard) renderTeam(w http.ResponseWriter, r *http.Request, confi
 		w.WriteHeader(http.StatusBadRequest)
 	}
 	renderPage(w, "team", data)
+}
+
+var doneMessages = map[string]string{
+	"dev-removed":     "The dev was removed and can't send reports any more. Past reports stay.",
+	"manager-added":   "The manager was added. Give them their login name and password yourself.",
+	"manager-removed": "The manager was removed and can't log in any more.",
+	"team-name":       "The team name was saved.",
+	"password":        "Your password was changed. You're logged out everywhere else.",
+	"github-saved":    "The GitHub token works and was saved. Pull requests are counted from the next sync.",
+	"github-unsure":   "The GitHub token was saved, but GitHub couldn't be reached to check it.",
+	"github-removed":  "The GitHub token was removed. Pull requests are no longer counted.",
+	"dev-settings":    "Your settings were saved.",
+}
+
+// typedName keeps what was typed into a rejected form, so it can be corrected instead of typed again.
+func typedName(r *http.Request, form string) string {
+	if r.URL.Path != form {
+		return ""
+	}
+	return r.PostFormValue("name")
 }
 
 func (t *teamDashboard) changeTeam(w http.ResponseWriter, r *http.Request, manager, next string, change func(*Config) error) {
@@ -561,8 +634,8 @@ type settingsPage struct {
 	MinPassword    int
 	MaxName        int
 	Storage        storagePanel
-	Saved          bool
 	Error          string
+	Done           string
 }
 
 func (t *teamDashboard) showSettings(w http.ResponseWriter, r *http.Request, config Config, manager string) {
@@ -572,35 +645,39 @@ func (t *teamDashboard) showSettings(w http.ResponseWriter, r *http.Request, con
 func (t *teamDashboard) renderSettings(w http.ResponseWriter, r *http.Request, config Config, manager, problem string) {
 	storage, err := newStoragePanel(t.dataDir, r.URL.Query())
 	if err != nil {
-		problem = firstNonEmpty(problem, err.Error())
+		storage.Error = err.Error()
 	}
+	teamName := config.TeamName
 	if problem != "" {
+		teamName = firstNonEmpty(typedName(r, "/settings/team"), teamName)
+	}
+	if problem != "" || err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 	}
 	renderPage(w, "settings", settingsPage{
 		Nav:            teamNav("settings", config, manager),
-		TeamName:       config.TeamName,
+		TeamName:       teamName,
 		HasGitHubToken: config.GitHubToken != "",
 		MinPassword:    minPasswordChars,
 		MaxName:        maxNameChars,
 		Storage:        storage,
-		Saved:          r.URL.Query().Has("saved"),
 		Error:          problem,
+		Done:           doneMessages[r.URL.Query().Get("done")],
 	})
 }
 
-func (t *teamDashboard) changeSettings(w http.ResponseWriter, r *http.Request, manager string, change func(*Config) error) {
+func (t *teamDashboard) changeSettings(w http.ResponseWriter, r *http.Request, manager, done string, change func(*Config) error) {
 	if err := updateConfig(t.configPath, change); err != nil {
 		config, _ := loadConfig(t.configPath)
 		t.renderSettings(w, r, config, manager, err.Error())
 		return
 	}
-	http.Redirect(w, r, "/settings?saved", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings?done="+done, http.StatusSeeOther)
 }
 
 func (t *teamDashboard) saveTeamName(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
 	name := strings.TrimSpace(r.FormValue("name"))
-	t.changeSettings(w, r, manager, func(config *Config) error {
+	t.changeSettings(w, r, manager, "team-name", func(config *Config) error {
 		if utf8.RuneCountInString(name) > maxNameChars || strings.ContainsFunc(name, unicode.IsControl) {
 			return fmt.Errorf("Use a name of up to %d characters.", maxNameChars)
 		}
@@ -623,7 +700,7 @@ func (t *teamDashboard) changePassword(w http.ResponseWriter, r *http.Request, c
 	}
 	t.forgetFailedLogins(address)
 	password := r.FormValue("password")
-	t.changeSettings(w, r, manager, func(config *Config) error {
+	t.changeSettings(w, r, manager, "password", func(config *Config) error {
 		if config.Managers[manager] != currentHash {
 			return errors.New("Your login was changed or removed in the meantime. Log in again.")
 		}
@@ -699,7 +776,7 @@ func (t *teamDashboard) addDev(w http.ResponseWriter, r *http.Request, _ Config,
 }
 
 func (t *teamDashboard) removeDev(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
-	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+	t.changeTeam(w, r, manager, "/team?done=dev-removed", func(config *Config) error {
 		delete(config.Tokens, r.FormValue("name"))
 		return nil
 	})
@@ -707,7 +784,7 @@ func (t *teamDashboard) removeDev(w http.ResponseWriter, r *http.Request, _ Conf
 
 func (t *teamDashboard) addManager(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
 	name, password := strings.TrimSpace(r.FormValue("name")), r.FormValue("password")
-	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+	t.changeTeam(w, r, manager, "/team?done=manager-added", func(config *Config) error {
 		if err := checkNewName(name, config.Managers); err != nil {
 			return err
 		}
@@ -719,7 +796,7 @@ func (t *teamDashboard) addManager(w http.ResponseWriter, r *http.Request, _ Con
 }
 
 func (t *teamDashboard) removeManager(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
-	t.changeTeam(w, r, manager, "/team", func(config *Config) error {
+	t.changeTeam(w, r, manager, "/team?done=manager-removed", func(config *Config) error {
 		if r.FormValue("name") == manager {
 			return errors.New("You can't remove yourself. Ask another manager to do it.")
 		}
@@ -728,11 +805,43 @@ func (t *teamDashboard) removeManager(w http.ResponseWriter, r *http.Request, _ 
 	})
 }
 
-func (t *teamDashboard) saveGitHubToken(w http.ResponseWriter, r *http.Request, _ Config, manager string) {
-	t.changeSettings(w, r, manager, func(config *Config) error {
-		config.GitHubToken = strings.TrimSpace(r.FormValue("token"))
+func (t *teamDashboard) saveGitHubToken(w http.ResponseWriter, r *http.Request, config Config, manager string) {
+	token, done := strings.TrimSpace(r.FormValue("token")), "github-removed"
+	if token != "" {
+		status, err := githubTokenStatus(token)
+		switch {
+		case status == http.StatusUnauthorized:
+			t.renderSettings(w, r, config, manager, "GitHub doesn't accept that token, so it wasn't saved. Check that you copied all of it and that it hasn't expired.")
+			return
+		case err != nil || status != http.StatusOK:
+			log.Printf("check the GitHub token: status %d, %v", status, err)
+			done = "github-unsure"
+		default:
+			done = "github-saved"
+		}
+	}
+	t.changeSettings(w, r, manager, done, func(config *Config) error {
+		config.GitHubToken = token
 		return nil
 	})
+}
+
+func githubTokenStatus(token string) (int, error) {
+	if strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return http.StatusUnauthorized, nil
+	}
+	request, err := http.NewRequest(http.MethodGet, githubAPI+"/rate_limit", nil)
+	if err != nil {
+		return 0, err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	client := http.Client{Timeout: githubCheckTimeout}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, err
+	}
+	response.Body.Close()
+	return response.StatusCode, nil
 }
 
 // checkNewName compares report file names, since names that differ only in case or punctuation would overwrite each other's reports.
@@ -888,7 +997,7 @@ func countPRs(token, user string, since time.Time) *int {
 		"q":        {fmt.Sprintf("type:pr author:%s created:%s..%s", user, since.Format(time.RFC3339), since.Add(24*time.Hour-time.Second).Format(time.RFC3339))},
 		"per_page": {"1"},
 	}
-	request, err := http.NewRequest(http.MethodGet, "https://api.github.com/search/issues?"+query.Encode(), nil)
+	request, err := http.NewRequest(http.MethodGet, githubAPI+"/search/issues?"+query.Encode(), nil)
 	if err != nil {
 		return nil
 	}
