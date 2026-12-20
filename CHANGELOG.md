@@ -1,8 +1,11 @@
 # Changelog
 
-## v0.1.0-rc6 (2026-12-20)
+## v1.0.0 (2026-12-20)
 
-Run the install command one more time to get this version. After that, devpulse tells you about new ones.
+The first full release. It includes the security fixes from v0.1.0-rc5, so anyone on an older version should update soon.
+
+### Updating from v0.1.0-rc5 or older
+Run the install command from the README one more time and press Enter at any question. Your settings, team and reports stay. After that, devpulse tells you about new versions.
 
 ### New
 - **Update now.** Both dashboards show when a new version is out. One click installs it and restarts devpulse; `devpulse update` does the same in a terminal.
@@ -19,6 +22,11 @@ Run the install command one more time to get this version. After that, devpulse 
 ### Changed
 - The dev's command asks whether to keep a team dashboard that an earlier setup left on that computer. Press Enter to keep it.
 - Setup says when it is updating an existing dashboard, and what to do when the settings on a computer are from an earlier setup.
+
+### Known limits
+- On Windows and macOS, setup and updating are tested automatically on GitHub's computers, but not yet on people's own.
+- There is no tray icon on macOS.
+- Traffic between devs and the dashboard isn't encrypted unless you set up https as described in the README. Use it only on a network you trust.
 
 ## v0.1.0-rc5 (2026-12-19)
 
